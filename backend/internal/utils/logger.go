@@ -2,18 +2,28 @@ package utils
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 
 	"sharex/internal/config"
-
-	"github.com/common-nighthawk/go-figure"
 )
+
+// Version is the build version, set by main from -ldflags "-X main.version=...".
+var Version = "dev"
+
+const banner = `
+   _____    ____   __  ___    ____
+  / ___/   /  _/  /  |/  /   / __ \
+  \__ \    / /   / /|_/ /   / /_/ /
+ ___/ /_ _/ /_ _/ /  / /_ _/ ____/
+/____/(_)___/(_)_/  /_/(_)_/
+`
 
 const (
 	// ANSI color codes
@@ -42,12 +52,20 @@ type LogEntry struct {
 }
 
 type Logger struct {
-	config   *config.Config
-	writers  map[LogLevel]io.Writer
-	rotators map[LogLevel]*LogRotator
-	files    map[LogLevel]*os.File
-	stopChan chan struct{}
+	// mu guards files: requests and background goroutines log concurrently, and rotation
+	// closes and reopens files (unguarded map writes crash the whole process).
+	mu         sync.Mutex
+	config     *config.Config
+	maxLogSize int64
+	rotator    *LogRotator
+	files      map[LogLevel]*os.File
+	stopChan   chan struct{}
 }
+
+var levels = []LogLevel{DEBUG, INFO, WARN, ERROR}
+
+// cleanupUnit is the unit of logging.cleanup_schedule (tests shorten it).
+var cleanupUnit = time.Minute
 
 func NewLogger(cfg *config.Config) (*Logger, error) {
 	// If logging is disabled globally, return a disabled logger
@@ -73,69 +91,35 @@ func NewLogger(cfg *config.Config) (*Logger, error) {
 		return nil, fmt.Errorf("max log age must be at least 1 day")
 	}
 
-	// Create log directory if it doesn't exist
-	if err := os.MkdirAll(cfg.Logging.LogDir, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create log directory: %w", err)
-	}
-
-	// Create archives directory if compression is enabled
+	// Create the log directory (and archives/ when compressing) up front
+	logDirs := []string{cfg.Logging.LogDir}
 	if cfg.Logging.CompressLogs {
-		archivesDir := filepath.Join(cfg.Logging.LogDir, "archives")
-		if err := os.MkdirAll(archivesDir, 0755); err != nil {
-			return nil, fmt.Errorf("failed to create archives directory: %w", err)
-		}
+		logDirs = append(logDirs, filepath.Join(cfg.Logging.LogDir, "archives"))
 	}
-
-	writers := make(map[LogLevel]io.Writer)
-	rotators := make(map[LogLevel]*LogRotator)
-	files := make(map[LogLevel]*os.File)
-
-	// Initialize writers for each log level
-	for level, levelConfig := range map[LogLevel]struct {
-		enabled       bool
-		consoleOutput bool
-		file          string
-	}{
-		DEBUG: {cfg.Logging.Debug.Enabled, cfg.Logging.Debug.ConsoleOutput && cfg.App.Environment == "development", cfg.Logging.Debug.File},
-		INFO:  {cfg.Logging.Info.Enabled, cfg.Logging.Info.ConsoleOutput && cfg.App.Environment == "development", cfg.Logging.Info.File},
-		WARN:  {cfg.Logging.Warn.Enabled, cfg.Logging.Warn.ConsoleOutput && cfg.App.Environment == "development", cfg.Logging.Warn.File},
-		ERROR: {cfg.Logging.Error.Enabled, cfg.Logging.Error.ConsoleOutput && cfg.App.Environment == "development", cfg.Logging.Error.File},
-	} {
-		if !levelConfig.enabled {
-			continue
+	for _, dir := range logDirs {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return nil, fmt.Errorf("failed to create log directory: %w", err)
 		}
-
-		// Add file writer
-		filePath := filepath.Join(cfg.Logging.LogDir, levelConfig.file)
-		file, err := openLogFile(filePath)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open log file for level %s: %w", level, err)
-		}
-		writers[level] = file
-		if f, ok := file.(*os.File); ok {
-			files[level] = f
-		}
-
-		// Create log rotator
-		rotator := NewLogRotator(
-			cfg.Logging.LogDir,
-			maxLogSize,
-			cfg.Logging.MaxLogAge,
-			cfg.Logging.CompressLogs,
-		)
-		rotators[level] = rotator
 	}
 
 	logger := &Logger{
-		config:   cfg,
-		writers:  writers,
-		rotators: rotators,
-		files:    files,
-		stopChan: make(chan struct{}),
+		config:     cfg,
+		maxLogSize: maxLogSize,
+		rotator:    NewLogRotator(cfg.Logging.LogDir, maxLogSize, cfg.Logging.MaxLogAge, cfg.Logging.CompressLogs),
+		files:      make(map[LogLevel]*os.File),
+		stopChan:   make(chan struct{}),
 	}
 
-	// Start background cleanup routine
-	go logger.startCleanupRoutine()
+	for _, level := range levels {
+		if enabled, _, _, _ := logger.levelSettings(level); enabled {
+			if err := logger.reopenFile(level); err != nil {
+				return nil, fmt.Errorf("failed to open log file for level %s: %w", level, err)
+			}
+		}
+	}
+
+	// Start background cleanup routine (interval read here, not in the goroutine)
+	go logger.startCleanupRoutine(time.Duration(cfg.Logging.CleanupSchedule) * cleanupUnit)
 
 	return logger, nil
 }
@@ -152,157 +136,88 @@ func InitializeLogger(cfg *config.Config) (*Logger, error) {
 
 	// Run initial cleanup and rotation
 	logger.Info("Running initial log cleanup", nil)
-	if err := logger.runCleanup(); err != nil {
-		return nil, fmt.Errorf("failed to run initial cleanup: %w", err)
-	}
+	logger.runCleanup()
 	logger.Info("Initial log cleanup completed", nil)
 
 	return logger, nil
 }
 
-func openLogFile(path string) (io.Writer, error) {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create directory: %w", err)
+// levelSettings reads a level's config at call time, so changes to cfg take effect.
+func (l *Logger) levelSettings(level LogLevel) (enabled, console bool, file, color string) {
+	lc := l.config.Logging
+	switch level {
+	case DEBUG:
+		return lc.Debug.Enabled, lc.Debug.ConsoleOutput, lc.Debug.File, colorBlue
+	case INFO:
+		return lc.Info.Enabled, lc.Info.ConsoleOutput, lc.Info.File, colorWhite
+	case WARN:
+		return lc.Warn.Enabled, lc.Warn.ConsoleOutput, lc.Warn.File, colorYellow
 	}
+	return lc.Error.Enabled, lc.Error.ConsoleOutput, lc.Error.File, colorRed
+}
 
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open log file: %w", err)
+func (l *Logger) logPath(level LogLevel) string {
+	_, _, file, _ := l.levelSettings(level)
+	return filepath.Join(l.config.Logging.LogDir, file)
+}
+
+func openLogFile(path string) (*os.File, error) {
+	os.MkdirAll(filepath.Dir(path), 0755) // if this fails, OpenFile reports why
+	return os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+}
+
+func writeLine(f *os.File, line []byte) error {
+	_, err := f.Write(append(line, '\n'))
+	return err
+}
+
+// writeLocked appends line to the level's file. A closed file (after a failed rotation) or
+// one never opened (level enabled after startup) is reopened once and written again.
+func (l *Logger) writeLocked(level LogLevel, line []byte) error {
+	if f, ok := l.files[level]; ok && writeLine(f, line) == nil {
+		return nil
 	}
-
-	return file, nil
+	if err := l.reopenFile(level); err != nil {
+		return err
+	}
+	return writeLine(l.files[level], line)
 }
 
 func (l *Logger) log(level LogLevel, message string, data interface{}) {
-	// If logging is disabled globally, don't log anything
-	if !l.config.Logging.Enabled {
+	enabled, console, _, color := l.levelSettings(level)
+	if !l.config.Logging.Enabled || !enabled {
 		return
 	}
 
-	// Check if the specific log level is enabled
-	var levelEnabled bool
-	switch level {
-	case DEBUG:
-		levelEnabled = l.config.Logging.Debug.Enabled
-	case INFO:
-		levelEnabled = l.config.Logging.Info.Enabled
-	case WARN:
-		levelEnabled = l.config.Logging.Warn.Enabled
-	case ERROR:
-		levelEnabled = l.config.Logging.Error.Enabled
-	default:
-		return
-	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 
-	if !levelEnabled {
-		return
-	}
-
-	// Check if rotation is needed before any write operation
-	if rotator, exists := l.rotators[level]; exists {
-		filePath := filepath.Join(l.config.Logging.LogDir, l.getLogFileName(level))
-
-		maxLogSize, err := l.config.GetMaxLogSize()
-		if err != nil {
-			l.logError("Failed to parse max log size", err)
-			return
-		}
-
-		// Check file size
-		if info, err := os.Stat(filePath); err == nil && info.Size() >= maxLogSize {
-			// Close the current file before rotation
-			if file, ok := l.files[level]; ok {
-				file.Close()
-				delete(l.files, level)
-			}
-
-			if err := rotator.RotateIfNeeded(filePath); err != nil {
-				l.logError("Failed to rotate log file", err)
-			}
-
-			// Reopen the file after rotation
-			if err := l.reopenFile(level); err != nil {
-				l.logError("Failed to reopen log file after rotation", err)
-				return
-			}
+	// Rotate before writing when the file has reached max_log_size
+	path := l.logPath(level)
+	if info, err := os.Stat(path); err == nil && info.Size() >= l.maxLogSize {
+		if err := l.rotateLocked(level, path); err != nil {
+			l.logErrorLocked("Failed to rotate log file", err)
 		}
 	}
 
-	writer, exists := l.writers[level]
-	if !exists {
-		return
-	}
-
-	entry := LogEntry{
+	jsonData, err := json.Marshal(LogEntry{
 		Timestamp: time.Now().Format(time.RFC3339),
 		Level:     level,
 		Message:   message,
 		Data:      data,
-	}
-
-	jsonData, err := json.Marshal(entry)
+	})
 	if err != nil {
-		l.logError("Failed to marshal log entry", err)
+		l.logErrorLocked("Failed to marshal log entry", err)
 		return
 	}
 
-	// Write to file first
-	if file, ok := writer.(*os.File); ok {
-		if _, err := fmt.Fprintln(file, string(jsonData)); err != nil {
-			l.logError("Failed to write to log file", err)
-			// Try to reopen the file if it's closed
-			if err := l.reopenFile(level); err != nil {
-				l.logError("Failed to reopen file after write error", err)
-				return
-			}
-			// Try writing again with the new file
-			if newFile, ok := l.writers[level].(*os.File); ok {
-				if _, err := fmt.Fprintln(newFile, string(jsonData)); err != nil {
-					l.logError("Failed to write to reopened log file", err)
-				}
-			}
-		}
+	if err := l.writeLocked(level, jsonData); err != nil {
+		l.logErrorLocked("Failed to write to log file", err)
 	}
 
 	// Only output to console in development environment
-	if l.config.App.Environment == "development" {
-		var color string
-		var shouldOutput bool
-
-		switch level {
-		case DEBUG:
-			color = colorBlue
-			shouldOutput = l.config.Logging.Debug.ConsoleOutput
-		case INFO:
-			color = colorWhite
-			shouldOutput = l.config.Logging.Info.ConsoleOutput
-		case WARN:
-			color = colorYellow
-			shouldOutput = l.config.Logging.Warn.ConsoleOutput
-		case ERROR:
-			color = colorRed
-			shouldOutput = l.config.Logging.Error.ConsoleOutput
-		}
-
-		if shouldOutput {
-			fmt.Fprintf(os.Stdout, "%s%s%s\n", color, string(jsonData), colorReset)
-		}
-	}
-}
-
-func (l *Logger) getLogFileName(level LogLevel) string {
-	switch level {
-	case DEBUG:
-		return l.config.Logging.Debug.File
-	case INFO:
-		return l.config.Logging.Info.File
-	case WARN:
-		return l.config.Logging.Warn.File
-	case ERROR:
-		return l.config.Logging.Error.File
-	default:
-		return ""
+	if console && l.config.App.Environment == "development" {
+		fmt.Fprintf(os.Stdout, "%s%s%s\n", color, string(jsonData), colorReset)
 	}
 }
 
@@ -323,9 +238,7 @@ func (l *Logger) Error(message string, data interface{}) {
 }
 
 func (l *Logger) LogStartup() {
-	// Create ASCII art logo
-	logo := figure.NewFigure("S.I.M.P", "slant", true)
-	logo.Print()
+	fmt.Print(banner)
 
 	// Get system information
 	hostname, _ := os.Hostname()
@@ -336,41 +249,39 @@ func (l *Logger) LogStartup() {
 
 	// Print startup information to console only
 	fmt.Printf("\n%sSystem Information:%s\n", colorBlue, colorReset)
+	fmt.Printf("Version: %s\n", Version)
 	fmt.Printf("Environment: %s\n", l.config.App.Environment)
 	fmt.Printf("Hostname: %s\n", hostname)
 	fmt.Printf("IP Address: %s\n", ip)
 	fmt.Printf("Go Version: %s\n", goVersion)
 
+	// The stats maps hold an "error" key instead of numbers when the path can't be read;
+	// print that rather than panicking on a type assertion.
 	fmt.Printf("\n%sSystem Storage:%s\n", colorBlue, colorReset)
-	fmt.Printf("Total Space: %s\n", formatBytes(systemStorage["total_bytes"].(uint64)))
-	fmt.Printf("Free Space: %s\n", formatBytes(systemStorage["free_bytes"].(uint64)))
-	fmt.Printf("Used Space: %s\n", formatBytes(systemStorage["used_bytes"].(uint64)))
-	fmt.Printf("Used Percentage: %.2f%%\n", systemStorage["used_percent"].(float64))
+	if e, failed := systemStorage["error"]; failed {
+		fmt.Printf("Unavailable: %v\n", e)
+	} else {
+		fmt.Printf("Total Space: %s\n", formatBytes(systemStorage["total_bytes"].(uint64)))
+		fmt.Printf("Free Space: %s\n", formatBytes(systemStorage["free_bytes"].(uint64)))
+		fmt.Printf("Used Space: %s\n", formatBytes(systemStorage["used_bytes"].(uint64)))
+		fmt.Printf("Used Percentage: %.2f%%\n", systemStorage["used_percent"].(float64))
+	}
 
 	fmt.Printf("\n%sApplication Storage:%s\n", colorBlue, colorReset)
 	fmt.Printf("Storage Path: %s\n", l.config.Storage.BasePath)
-	fmt.Printf("Total Files: %d\n", appStorage["total_files"].(int))
-	fmt.Printf("Total Size: %s\n", formatBytes(appStorage["total_size"].(uint64)))
-	fmt.Printf("Average File Size: %s\n", formatBytes(appStorage["avg_file_size"].(uint64)))
+	if e, failed := appStorage["error"]; failed {
+		fmt.Printf("Unavailable: %v\n", e)
+	} else {
+		fmt.Printf("Total Files: %d\n", appStorage["total_files"].(int))
+		fmt.Printf("Total Size: %s\n", formatBytes(appStorage["total_size"].(uint64)))
+		fmt.Printf("Average File Size: %s\n", formatBytes(appStorage["avg_file_size"].(uint64)))
+	}
 
 	fmt.Printf("\n%sConfiguration:%s\n", colorBlue, colorReset)
 	fmt.Printf("Port: %d\n", l.config.App.Port)
 
-	maxFileSize, err := l.config.GetMaxFileSize()
-	if err != nil {
-		l.Error("Failed to parse max file size", map[string]interface{}{
-			"error": err.Error(),
-		})
-		return
-	}
-
-	maxLogSize, err := l.config.GetMaxLogSize()
-	if err != nil {
-		l.Error("Failed to parse max log size", map[string]interface{}{
-			"error": err.Error(),
-		})
-		return
-	}
+	maxFileSize, _ := l.config.GetMaxFileSize() // validated by config.LoadConfig
+	maxLogSize := l.maxLogSize
 
 	// Print configuration
 	fmt.Printf("Max File Size: %s\n", formatBytes(uint64(maxFileSize)))
@@ -425,6 +336,7 @@ func (l *Logger) LogStartup() {
 
 	// Log the startup event and logger initialization
 	l.Info("Application started", map[string]interface{}{
+		"version":     Version,
 		"environment": l.config.App.Environment,
 		"port":        l.config.App.Port,
 	})
@@ -438,16 +350,14 @@ func (l *Logger) LogStartup() {
 	})
 }
 
+// interfaceAddrs is net.InterfaceAddrs (tests replace it).
+var interfaceAddrs = net.InterfaceAddrs
+
 func getLocalIP() string {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return "unknown"
-	}
+	addrs, _ := interfaceAddrs() // on error: no addresses, "unknown"
 	for _, addr := range addrs {
-		if ipnet, ok := addr.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
-			if ipnet.IP.To4() != nil {
-				return ipnet.IP.String()
-			}
+		if ipnet, ok := addr.(*net.IPNet); ok && !ipnet.IP.IsLoopback() && ipnet.IP.To4() != nil {
+			return ipnet.IP.String()
 		}
 	}
 	return "unknown"
@@ -544,85 +454,44 @@ func formatRateLimitStatus(rl struct {
 	return status
 }
 
-func (l *Logger) runCleanup() error {
-	// Check and rotate all log files
-	for level, rotator := range l.rotators {
-		filePath := filepath.Join(l.config.Logging.LogDir, l.getLogFileName(level))
+// runCleanup rotates oversized log files and deletes archives older than max_log_age.
+func (l *Logger) runCleanup() {
+	// snapshot the levels under the lock: log() may reopen files concurrently
+	l.mu.Lock()
+	open := make([]LogLevel, 0, len(l.files))
+	for level := range l.files {
+		open = append(open, level)
+	}
+	l.mu.Unlock()
 
-		maxLogSize, err := l.config.GetMaxLogSize()
+	for _, level := range open {
+		path := l.logPath(level)
+		if info, err := os.Stat(path); err != nil || info.Size() < l.maxLogSize {
+			continue
+		}
+		l.mu.Lock()
+		err := l.rotateLocked(level, path)
+		l.mu.Unlock()
 		if err != nil {
-			return fmt.Errorf("failed to parse max log size: %w", err)
+			l.logError("Failed to rotate log file during cleanup", err)
+			continue
 		}
-
-		// Check if file exists and needs rotation
-		if info, err := os.Stat(filePath); err == nil {
-			if info.Size() >= maxLogSize {
-				// Log that we're going to rotate this file
-				l.Info("Starting log rotation", map[string]interface{}{
-					"file":     filePath,
-					"size":     info.Size(),
-					"max_size": maxLogSize,
-					"level":    level,
-				})
-
-				// Close the current file before rotation
-				if file, ok := l.files[level]; ok {
-					file.Close()
-					delete(l.files, level)
-				}
-
-				if err := rotator.RotateIfNeeded(filePath); err != nil {
-					l.logError("Failed to rotate log file during cleanup", err)
-					continue
-				}
-
-				// Reopen the file after rotation
-				if err := l.reopenFile(level); err != nil {
-					l.logError("Failed to reopen log file after rotation", err)
-					continue
-				}
-
-				// Log successful rotation
-				l.Info("Log rotation completed", map[string]interface{}{
-					"file":  filePath,
-					"level": level,
-				})
-			} else {
-				// Log that no rotation is needed
-				l.Info("No rotation needed for log file", map[string]interface{}{
-					"file":     filePath,
-					"size":     info.Size(),
-					"max_size": maxLogSize,
-					"level":    level,
-				})
-			}
-		}
+		l.Info("Log rotation completed", map[string]interface{}{"file": path, "level": level})
 	}
 
-	// Run cleanup for all rotators
-	for _, rotator := range l.rotators {
-		if err := rotator.CleanupOldArchives(); err != nil {
-			l.logError("Failed to cleanup old archives", err)
-		}
+	if err := l.rotator.CleanupOldArchives(); err != nil {
+		l.logError("Failed to cleanup old archives", err)
 	}
-
-	return nil
 }
 
-func (l *Logger) startCleanupRoutine() {
-	ticker := time.NewTicker(time.Duration(l.config.Logging.CleanupSchedule) * time.Minute)
+func (l *Logger) startCleanupRoutine(every time.Duration) {
+	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
-			l.Info("Starting scheduled log cleanup", map[string]interface{}{
-				"schedule_minutes": l.config.Logging.CleanupSchedule,
-			})
-			if err := l.runCleanup(); err != nil {
-				l.logError("Failed to run scheduled cleanup", err)
-			}
-			l.Info("Completed scheduled log cleanup", nil)
+			l.runCleanup()
 		case <-l.stopChan:
 			return
 		}
@@ -637,95 +506,57 @@ func (l *Logger) Close() error {
 	// Stop the cleanup routine
 	close(l.stopChan)
 
-	// Cleanup old archives
-	for _, rotator := range l.rotators {
-		if err := rotator.CleanupOldArchives(); err != nil {
-			return fmt.Errorf("failed to cleanup old archives: %w", err)
-		}
-	}
-
-	// Close all files
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	errs := []error{l.rotator.CleanupOldArchives()}
 	for _, file := range l.files {
-		if err := file.Close(); err != nil {
-			return err
-		}
+		errs = append(errs, file.Close())
 	}
+	return errors.Join(errs...)
+}
+
+// reopenFile (re)opens a level's log file. On failure the level has no open file.
+func (l *Logger) reopenFile(level LogLevel) error {
+	if file, ok := l.files[level]; ok {
+		file.Close()
+	}
+	file, err := openLogFile(l.logPath(level))
+	if err != nil {
+		delete(l.files, level)
+		return err
+	}
+	l.files[level] = file
 	return nil
 }
 
-// reopenFile attempts to reopen a log file for a given level
-func (l *Logger) reopenFile(level LogLevel) error {
-	filePath := filepath.Join(l.config.Logging.LogDir, l.getLogFileName(level))
-
-	// Close existing file if it exists
+// rotateLocked archives one level's file and opens a fresh one. Caller holds l.mu.
+// The file is reopened even if archiving failed, so logging carries on.
+func (l *Logger) rotateLocked(level LogLevel, path string) error {
 	if file, ok := l.files[level]; ok {
 		file.Close()
 		delete(l.files, level)
 	}
-
-	// Open new file
-	newFile, err := openLogFile(filePath)
-	if err != nil {
-		return fmt.Errorf("failed to reopen log file: %w", err)
-	}
-
-	// Update writers and files maps
-	l.writers[level] = newFile
-	if f, ok := newFile.(*os.File); ok {
-		l.files[level] = f
-	}
-
-	return nil
+	return errors.Join(l.rotator.RotateIfNeeded(path), l.reopenFile(level))
 }
 
-// logError is a helper method to log errors that occur within the logger itself
+// logError logs a failure inside the logger itself, from code that doesn't hold l.mu.
 func (l *Logger) logError(message string, err error) {
-	// Create error entry
-	entry := LogEntry{
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.logErrorLocked(message, err)
+}
+
+// logErrorLocked writes the logger's own failures to error.log, with stderr as the last resort.
+func (l *Logger) logErrorLocked(message string, err error) {
+	// only strings inside, so Marshal can't fail
+	jsonData, _ := json.Marshal(LogEntry{
 		Timestamp: time.Now().Format(time.RFC3339),
 		Level:     ERROR,
 		Message:   message,
-		Data: map[string]interface{}{
-			"error": err.Error(),
-		},
-	}
-
-	// Marshal to JSON
-	jsonData, err := json.Marshal(entry)
-	if err != nil {
-		// If we can't even marshal the error, fall back to stderr
-		fmt.Fprintf(os.Stderr, "Critical logger error: %v\n", err)
-		return
-	}
-
-	// Try to write to error log file
-	if file, ok := l.files[ERROR]; ok {
-		if _, err := fmt.Fprintln(file, string(jsonData)); err != nil {
-			// If we can't write to error log, try to reopen it
-			if err := l.reopenFile(ERROR); err != nil {
-				// If reopening fails, fall back to stderr
-				fmt.Fprintf(os.Stderr, "%s\n", string(jsonData))
-				return
-			}
-			// Try writing again with the new file
-			if newFile, ok := l.files[ERROR]; ok {
-				if _, err := fmt.Fprintln(newFile, string(jsonData)); err != nil {
-					fmt.Fprintf(os.Stderr, "%s\n", string(jsonData))
-				}
-			}
-		}
-	} else {
-		// If no error log file is available, try to create it
-		if err := l.reopenFile(ERROR); err != nil {
-			fmt.Fprintf(os.Stderr, "%s\n", string(jsonData))
-			return
-		}
-		// Try writing with the new file
-		if newFile, ok := l.files[ERROR]; ok {
-			if _, err := fmt.Fprintln(newFile, string(jsonData)); err != nil {
-				fmt.Fprintf(os.Stderr, "%s\n", string(jsonData))
-			}
-		}
+		Data:      map[string]interface{}{"error": err.Error()},
+	})
+	if l.writeLocked(ERROR, jsonData) != nil {
+		fmt.Fprintln(os.Stderr, string(jsonData))
 	}
 
 	// In development mode, print colored output to console

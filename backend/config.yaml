@@ -8,6 +8,21 @@ app:
   upload_key: "your-upload-key" # Change this in production
   ipinfo_token: "your-ipinfo-api-token" # Add your IPinfo API token here (get it at https://ipinfo.io/signup)
   enable_ip_tracking: false # Enable or disable IP tracking if you have populated the ipinfo_token
+  ip_retention_days: 90 # Blank viewer IPs older than this many days (counts/countries are kept). 0 = keep forever
+
+# Which reverse proxies may tell the app the real client IP (used for rate limiting,
+# view stats and Secure cookies). Headers from anyone else are ignored, so they can't be forged.
+# Entries: IPs, CIDRs, or the presets "cloudflare", "loopback", "private".
+# See docs/deployment/reverse-proxy.mdx for nginx, Caddy/Traefik, ngrok and Cloudflare Tunnel.
+proxy:
+  # Behind Cloudflare (orange-cloud DNS). This is also the default if this section is removed.
+  trusted_proxies: ["cloudflare"]
+  client_ip_header: "CF-Connecting-IP"
+  # Cloudflare Tunnel (cloudflared on this host):  ["cloudflare", "loopback"]  + CF-Connecting-IP
+  # nginx on this host:                            ["loopback"]                + X-Real-IP
+  # ngrok agent on this host:                      ["loopback"]                + X-Forwarded-For
+  # proxy in another Docker container:            ["private"]                 + X-Forwarded-For
+  # no proxy at all:                               []
 
 user:
   username: "youremail@example.com"
@@ -19,11 +34,28 @@ database:
 storage:
   base_path: "./storage"
   max_storage: "500MB" # Maximum total storage size for all files
+  # Upload types. Built in (content is verified):
+  #   images (shown inline):   jpg jpeg png gif webp bmp svg   (+ jfif pjpeg pjp, not enabled by default)
+  #   videos (played inline):  mp4 webm
+  #   files (download only, under /file/):  tiff tif mpeg mpg psd xcf
+  # Any other extension you add (e.g. "zip", "blend") is a custom type: accepted without a
+  # content check and only ever served as a download. Videos usually need a larger max_file_size.
   allowed_extensions:
     - "jpg"
     - "jpeg"
     - "png"
     - "gif"
+    - "webp"
+    - "bmp"
+    - "svg"
+    - "mp4"
+    - "webm"
+    - "tiff"
+    - "tif"
+    - "mpeg"
+    - "mpg"
+    - "psd"
+    - "xcf"
 
 logging:
   enabled: true

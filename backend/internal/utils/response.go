@@ -22,30 +22,12 @@ func SendError(w http.ResponseWriter, message string, status int) {
 	})
 }
 
-// SendSuccess sends a JSON success response with optional data
-func SendSuccess(w http.ResponseWriter, data interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(Response{
-		Success: true,
-		Data:    data,
-	})
-}
-
-// Common error responses
-func SendBadRequest(w http.ResponseWriter, message string) {
-	SendError(w, message, http.StatusBadRequest)
-}
-
 func SendUnauthorized(w http.ResponseWriter, message string) {
 	SendError(w, message, http.StatusUnauthorized)
 }
 
 func SendForbidden(w http.ResponseWriter, message string) {
 	SendError(w, message, http.StatusForbidden)
-}
-
-func SendNotFound(w http.ResponseWriter, message string) {
-	SendError(w, message, http.StatusNotFound)
 }
 
 func SendInternalError(w http.ResponseWriter, message string) {

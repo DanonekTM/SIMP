@@ -2,8 +2,6 @@ package utils
 
 import (
 	"net"
-	"net/http"
-	"strings"
 )
 
 var privateCIDRs = []string{
@@ -28,6 +26,15 @@ var privateCIDRs = []string{
 	"fe80::/10",          // IPv6 Link-local
 }
 
+// privateNets is privateCIDRs parsed once (the list is constant, so parsing can't fail)
+var privateNets = func() []*net.IPNet {
+	nets := make([]*net.IPNet, len(privateCIDRs))
+	for i, c := range privateCIDRs {
+		_, nets[i], _ = net.ParseCIDR(c)
+	}
+	return nets
+}()
+
 // IsPrivateIP checks if an IP address is private or reserved
 func IsPrivateIP(ipStr string) bool {
 	// Handle special cases first
@@ -41,82 +48,11 @@ func IsPrivateIP(ipStr string) bool {
 		return false
 	}
 
-	// Check if the IP is in any of the private CIDR ranges
-	for _, cidr := range privateCIDRs {
-		_, network, err := net.ParseCIDR(cidr)
-		if err != nil {
-			continue
-		}
+	for _, network := range privateNets {
 		if network.Contains(ip) {
 			return true
 		}
 	}
 
 	return false
-}
-
-// GetIPFromAddr extracts the IP address from an HTTP request or other sources
-func GetIPFromAddr(addr interface{}) string {
-	switch v := addr.(type) {
-	case *http.Request:
-		// Try to get the real IP from various headers
-		// Check Cloudflare headers first
-		if cfIP := v.Header.Get("Cf-Connecting-Ip"); cfIP != "" {
-			return cfIP
-		}
-
-		// Check X-Forwarded-For
-		if forwardedFor := v.Header.Get("X-Forwarded-For"); forwardedFor != "" {
-			// X-Forwarded-For can contain multiple IPs, take the first one
-			ips := strings.Split(forwardedFor, ",")
-			if len(ips) > 0 {
-				return strings.TrimSpace(ips[0])
-			}
-		}
-
-		// Check X-Real-IP
-		if realIP := v.Header.Get("X-Real-IP"); realIP != "" {
-			return realIP
-		}
-
-		// Check X-Client-IP
-		if clientIP := v.Header.Get("X-Client-IP"); clientIP != "" {
-			return clientIP
-		}
-
-		// If no headers are present, use RemoteAddr
-		if v.RemoteAddr != "" {
-			ip, _, err := net.SplitHostPort(v.RemoteAddr)
-			if err == nil {
-				return ip
-			}
-			return v.RemoteAddr
-		}
-
-	case string:
-		// If it's already a string, try to extract IP from "ip:port" format
-		if strings.Contains(v, ":") {
-			ip, _, err := net.SplitHostPort(v)
-			if err == nil {
-				return ip
-			}
-		}
-		return v
-
-	case net.Addr:
-		// If it's a net.Addr, extract IP from the string representation
-		addrStr := v.String()
-		if strings.Contains(addrStr, ":") {
-			ip, _, err := net.SplitHostPort(addrStr)
-			if err == nil {
-				return ip
-			}
-		}
-		return addrStr
-
-	default:
-		return ""
-	}
-
-	return ""
 }

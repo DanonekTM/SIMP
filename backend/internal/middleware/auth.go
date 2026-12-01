@@ -1,14 +1,64 @@
 package middleware
 
 import (
+	"context"
+	"errors"
 	"net/http"
-	"sharex/internal/config"
-	"sharex/internal/utils"
 	"strings"
+
+	"sharex/internal/config"
+	"sharex/internal/storage"
+	"sharex/internal/utils"
 )
 
+type ctxKey struct{}
+
+// Username returns the authenticated user set by AuthMiddleware ("" on public routes).
+func Username(r *http.Request) string {
+	u, _ := r.Context().Value(ctxKey{}).(string)
+	return u
+}
+
+// SecureCookies reports whether cookies for this request must be Secure: always in
+// production, and whenever the client is on HTTPS (directly or via a trusted proxy).
+func SecureCookies(cfg *config.Config, r *http.Request) bool {
+	return cfg.App.Environment == "production" || cfg.ClientIP().IsHTTPS(r)
+}
+
+var errSession = errors.New("invalid session")
+
+// CheckToken validates a JWT of the wanted type and that it hasn't been revoked by logout.
+func CheckToken(db *storage.DB, cfg *config.Config, token string, want utils.TokenType) (*utils.Claims, error) {
+	if token == "" {
+		return nil, errSession
+	}
+	claims, err := utils.ValidateToken(token, cfg.App.JWTSecret)
+	if err != nil || claims.TokenType != want {
+		return nil, errSession
+	}
+	user, err := db.GetUser(claims.Username)
+	if err != nil {
+		return nil, err
+	}
+	if user == nil || user.TokenVersion != claims.Version {
+		return nil, errSession
+	}
+	return claims, nil
+}
+
+// RefreshSession issues a new token pair from a valid refresh token cookie.
+func RefreshSession(w http.ResponseWriter, r *http.Request, db *storage.DB, cfg *config.Config) (*utils.Claims, error) {
+	claims, err := CheckToken(db, cfg, utils.GetTokenFromCookie(r, "refresh_token"), utils.RefreshToken)
+	if err != nil {
+		return nil, err
+	}
+	access, refresh := utils.GenerateTokenPair(claims.Username, claims.Version, cfg.App.JWTSecret)
+	utils.SetTokenCookies(w, access, refresh, SecureCookies(cfg, r))
+	return claims, nil
+}
+
 // AuthMiddleware handles authentication for protected routes
-func AuthMiddleware(cfg *config.Config) func(http.Handler) http.Handler {
+func AuthMiddleware(cfg *config.Config, db *storage.DB) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Skip auth for non-API routes (frontend routes)
@@ -26,57 +76,16 @@ func AuthMiddleware(cfg *config.Config) func(http.Handler) http.Handler {
 				return
 			}
 
-			// Get access token from cookie
-			accessToken := utils.GetTokenFromCookie(r, "access_token")
-			if accessToken == "" {
-				utils.SendUnauthorized(w, "No access token found")
-				return
-			}
-
-			// Validate access token
-			claims, err := utils.ValidateToken(accessToken, cfg.App.JWTSecret)
+			claims, err := CheckToken(db, cfg, utils.GetTokenFromCookie(r, "access_token"), utils.AccessToken)
 			if err != nil {
-				// Try to refresh the token
-				refreshToken := utils.GetTokenFromCookie(r, "refresh_token")
-				if refreshToken == "" {
-					utils.SendUnauthorized(w, "No refresh token found")
+				// Access token missing, expired or revoked: try the refresh token
+				if claims, err = RefreshSession(w, r, db, cfg); err != nil {
+					utils.SendUnauthorized(w, "Not authenticated")
 					return
 				}
-
-				// Validate refresh token
-				refreshClaims, err := utils.ValidateToken(refreshToken, cfg.App.JWTSecret)
-				if err != nil || refreshClaims.TokenType != utils.RefreshToken {
-					utils.SendUnauthorized(w, "Invalid refresh token")
-					return
-				}
-
-				// Generate new token pair
-				newAccessToken, newRefreshToken, err := utils.GenerateTokenPair(refreshClaims.Username, cfg.App.JWTSecret)
-				if err != nil {
-					utils.SendInternalError(w, "Failed to generate new tokens")
-					return
-				}
-
-				// Set new cookies
-				utils.SetTokenCookies(w, newAccessToken, newRefreshToken, cfg.App.Environment == "production")
-
-				// Update request with new token
-				r.AddCookie(&http.Cookie{
-					Name:  "access_token",
-					Value: newAccessToken,
-				})
-
-				next.ServeHTTP(w, r)
-				return
 			}
 
-			if claims.TokenType != utils.AccessToken {
-				utils.SendUnauthorized(w, "Invalid token type")
-				return
-			}
-
-			// Token is valid, proceed
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, claims.Username)))
 		})
 	}
 }

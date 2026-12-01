@@ -1,8 +1,6 @@
 package middleware
 
 import (
-	"bytes"
-	"io"
 	"net/http"
 	"time"
 
@@ -16,14 +14,6 @@ func LoggingMiddleware(cfg *config.Config, logger *utils.Logger) func(http.Handl
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
 
-			// Read request body if it exists
-			var bodyBytes []byte
-			if r.Body != nil {
-				bodyBytes, _ = io.ReadAll(r.Body)
-				// Restore the body for the next handler
-				r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
-			}
-
 			// Create a custom response writer to capture the status code
 			rw := &responseWriter{
 				ResponseWriter: w,
@@ -36,13 +26,16 @@ func LoggingMiddleware(cfg *config.Config, logger *utils.Logger) func(http.Handl
 			// Calculate request duration
 			duration := time.Since(start)
 
-			// Log the request
+			// Never log bodies (login passwords, uploads) or private image keys
+			query := r.URL.Query()
+			if query.Has("key") {
+				query.Set("key", "[REDACTED]")
+			}
 			logger.Debug("Incoming request", map[string]interface{}{
 				"method":     r.Method,
 				"path":       r.URL.Path,
-				"query":      r.URL.Query(),
-				"headers":    sanitizeHeaders(r.Header, cfg.App.Environment),
-				"body":       string(bodyBytes),
+				"query":      query,
+				"headers":    sanitizeHeaders(r.Header),
 				"status":     rw.statusCode,
 				"duration":   duration.String(),
 				"remote_ip":  r.RemoteAddr,
@@ -65,11 +58,10 @@ func (rw *responseWriter) WriteHeader(code int) {
 }
 
 // sanitizeHeaders removes sensitive information from headers
-func sanitizeHeaders(headers http.Header, environment string) map[string]string {
+func sanitizeHeaders(headers http.Header) map[string]string {
 	sanitized := make(map[string]string)
 	for key, values := range headers {
-		// Only redact in production
-		if environment == "production" && (key == "Authorization" || key == "Cookie") {
+		if key == "Authorization" || key == "Cookie" {
 			sanitized[key] = "[REDACTED]"
 			continue
 		}

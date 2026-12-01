@@ -1,5 +1,7 @@
 package handlers
 
+import "strings"
+
 // CountryCodeMap maps country names to ISO 3166-1 alpha-2 codes
 var CountryCodeMap = map[string]string{
 	"Afghanistan":                       "af",
@@ -197,4 +199,23 @@ var CountryCodeMap = map[string]string{
 	"Yemen":                             "ye",
 	"Zambia":                            "zm",
 	"Zimbabwe":                          "zw",
+}
+
+// countryNameByCode is CountryCodeMap reversed (lower-case code -> name).
+var countryNameByCode = func() map[string]string {
+	m := make(map[string]string, len(CountryCodeMap))
+	for name, code := range CountryCodeMap {
+		m[code] = name
+	}
+	return m
+}()
+
+// country turns a stored IPinfo country code ("US", "", "Unknown", or anything unmapped)
+// into a lower-case flag code and a display name.
+func country(stored string) (code, name string) {
+	code = strings.ToLower(stored)
+	if name, ok := countryNameByCode[code]; ok {
+		return code, name
+	}
+	return "unknown", "Unknown"
 }

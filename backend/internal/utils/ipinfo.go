@@ -23,6 +23,8 @@ var (
 	lastRequest     time.Time
 	rateLimitMutex  sync.Mutex
 	logger          *Logger
+	ipInfoClient    = &http.Client{Timeout: 5 * time.Second}
+	ipInfoBaseURL   = "https://ipinfo.io" // overridden in tests
 )
 
 // SetLogger sets the logger instance for IP info functions
@@ -30,7 +32,8 @@ func SetIPInfoLogger(l *Logger) {
 	logger = l
 }
 
-func GetIPInfo(r *http.Request, token string) (*IPInfoResponse, error) {
+// GetIPInfo looks up the country of ip (already resolved by clientip, so proxy headers are trusted correctly).
+func GetIPInfo(ip, token string) (*IPInfoResponse, error) {
 	if logger == nil {
 		return nil, fmt.Errorf("logger not initialized")
 	}
@@ -44,14 +47,8 @@ func GetIPInfo(r *http.Request, token string) (*IPInfoResponse, error) {
 	lastRequest = time.Now()
 	rateLimitMutex.Unlock()
 
-	// Extract IP from the request
-	ip := GetIPFromAddr(r)
 	if ip == "" {
-		logger.Error("Failed to extract IP from request", map[string]interface{}{
-			"remote_addr": r.RemoteAddr,
-			"headers":     r.Header,
-		})
-		return nil, fmt.Errorf("failed to extract IP from request")
+		return nil, fmt.Errorf("no client IP")
 	}
 
 	// Skip private IPs
@@ -65,8 +62,8 @@ func GetIPInfo(r *http.Request, token string) (*IPInfoResponse, error) {
 		}, nil
 	}
 
-	url := fmt.Sprintf("https://ipinfo.io/%s?token=%s", ip, token)
-	resp, err := http.Get(url)
+	url := fmt.Sprintf("%s/%s?token=%s", ipInfoBaseURL, ip, token)
+	resp, err := ipInfoClient.Get(url)
 	if err != nil {
 		logger.Error("Failed to get IP info from API", map[string]interface{}{
 			"error": err.Error(),
