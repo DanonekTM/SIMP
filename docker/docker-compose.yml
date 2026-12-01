@@ -2,6 +2,8 @@ services:
   simp:
     container_name: simp
     image: simp:latest
+    # The image runs as uid/gid 1000 (not root). The mounted ./simp_app must be writable by it:
+    #   sudo chown -R 1000:1000 ./simp_app
     ports:
       - 3000:3000 #Change ports mapped to host
     volumes:
@@ -16,9 +18,8 @@ services:
   # Optional Redis service - comment out if not needed
   simp-redis:
     container_name: simp-redis
-    image: redis:latest
-    ports:
-      - "6379:6379"
+    image: redis:8.12-alpine
+    # No host port mapping: Redis has no password, and simp reaches it over the compose network
     volumes:
       - redis_data:/data
     command: redis-server --appendonly yes

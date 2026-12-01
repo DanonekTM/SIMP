@@ -1,45 +1,53 @@
+# Build args (set by .github/workflows/docker-build.yml):
+#   VERSION  shown in the admin footer and the startup log (default "dev")
+#   UID/GID  user the server runs as; match the owner of your bind-mounted simp_app/ directory
+
 # Build frontend
-FROM node:23-alpine AS frontend-builder
+FROM node:26-alpine AS frontend-builder
+ARG VERSION=dev
 WORKDIR /app/frontend
 COPY frontend/package*.json ./
-RUN npm install
+RUN npm ci
 COPY frontend/ .
-RUN npm run build
+RUN VITE_APP_VERSION="$VERSION" npm run build
 
 # Build backend
-FROM golang:1.24-alpine AS backend-builder
+FROM golang:1.27-alpine AS backend-builder
+ARG VERSION=dev
 WORKDIR /app/backend
 
-# Install build dependencies for SQLite and cross-compilation
-RUN apk add --no-cache gcc musl-dev g++ make
+# C toolchain for the cgo SQLite driver
+RUN apk add --no-cache gcc musl-dev
 
 COPY backend/go.* ./
 RUN go mod download
 COPY backend/ .
 
-# Enable CGO and set target platform based on build platform
 ARG TARGETARCH
-ENV CGO_ENABLED=1
-ENV GOOS=linux
-ENV GOARCH=${TARGETARCH}
-RUN go build -o simp cmd/main.go
+ENV CGO_ENABLED=1 GOOS=linux GOARCH=${TARGETARCH}
+RUN go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o simp ./cmd/main.go
 
 # Final stage
-FROM alpine:latest
+FROM alpine:3.24
+ARG UID=1000
+ARG GID=1000
 WORKDIR /app
 
-# Install runtime dependencies
-RUN apk add --no-cache ca-certificates tzdata sqlite
+RUN apk add --no-cache ca-certificates tzdata \
+    && addgroup -g "$GID" simp \
+    && adduser -D -H -u "$UID" -G simp simp
 
-# Copy frontend build
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
-
-# Copy backend binary and static files
 COPY --from=backend-builder /app/backend/simp /app/simp
 COPY --from=backend-builder /app/backend/frontend/static /app/frontend/static
 
-# Create necessary directories
-RUN mkdir -p /app/logs /app/storage
+# /app must be writable too: SQLite creates its journal file next to simp.db
+RUN mkdir -p /app/logs /app/storage && chown -R simp:simp /app
 
-# Command to run the application
-CMD ["/app/simp"] 
+# Not root: a bug in the app can no longer write anywhere in the container.
+# Upgrading from an image that ran as root? Fix ownership of the bind mounts once:
+#   sudo chown -R 1000:1000 ./simp_app
+USER simp
+
+EXPOSE 3000
+CMD ["/app/simp"]
