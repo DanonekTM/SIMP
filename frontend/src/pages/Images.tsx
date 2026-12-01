@@ -1,72 +1,76 @@
-import { useState, useEffect, lazy, Suspense } from "react";
+import { useState, useEffect } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
-// Lazy load ImageGrid for better performance
-const ImageGrid = lazy(() => import("@/components/Images/ImageGrid"));
+// Not lazy: this page is already a lazy route chunk, and a second Suspense
+// fallback (spinner -> skeleton -> grid) made the layout jump on every load.
+import ImageGrid, { GridScope } from "@/components/Images/ImageGrid";
 import { UploadCloud } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { uploadImage, getConfig } from "@/services/api";
-import { useAuth } from "@/context/AuthContext";
-import { Image } from "@/types";
 
-// Loading fallback component
-const ImageGridLoading = () => (
-  <div className="w-full p-8 flex justify-center">
-    <div className="h-8 w-8 animate-spin rounded-full border-4 border-primary border-t-transparent"></div>
-    <span className="ml-3 text-muted-foreground">Loading images...</span>
-  </div>
-);
+const UNITS: Record<string, number> = {
+  B: 1,
+  KB: 1024,
+  MB: 1024 ** 2,
+  GB: 1024 ** 3,
+  TB: 1024 ** 4,
+};
 
-const Images = () => {
+// "10MB" -> bytes, same format as max_file_size in config.yaml. Unparsable values fall back to 1MB.
+const parseFileSize = (sizeStr: string): number => {
+  const match = sizeStr.trim().toUpperCase().match(/^(\d+(?:\.\d+)?)\s*([KMGT]?B)$/);
+  return match ? parseFloat(match[1]) * UNITS[match[2]] : UNITS.MB;
+};
+
+const extensionOf = (name: string) =>
+  name.includes(".") ? name.split(".").pop()!.toLowerCase() : "";
+
+const PAGES: Record<GridScope, { title: string; description: string }> = {
+  media: {
+    title: "Images",
+    description: "Manage your hosted images and videos and view their statistics",
+  },
+  file: {
+    title: "Files",
+    description: "Files browsers can't display (PSD, XCF, TIFF, ...) are shared as downloads",
+  },
+};
+
+// One upload button for every type; the grid below shows this page's scope.
+const Images = ({ scope = "media" }: { scope?: GridScope }) => {
   const { toast } = useToast();
-  const { isAuthenticated } = useAuth();
   const [isUploading, setIsUploading] = useState(false);
-  const [newImage, setNewImage] = useState<Image | null>(null);
-  const [maxFileSize, setMaxFileSize] = useState<string>("1MB");
+  const queryClient = useQueryClient();
+  const [maxFileSize, setMaxFileSize] = useState("1MB");
+  // null until the config arrives: then the server is the only check
+  const [allowed, setAllowed] = useState<string[] | null>(null);
 
   useEffect(() => {
-    const fetchConfig = async () => {
-      try {
-        const config = await getConfig();
+    getConfig()
+      .then((config) => {
         setMaxFileSize(config.max_file_size);
-      } catch (error) {
-        console.error("Failed to fetch config:", error);
-      }
-    };
+        setAllowed(config.allowed_extensions);
+      })
+      .catch((error) => console.error("Failed to fetch config:", error));
+  }, []);
 
-    if (isAuthenticated) {
-      fetchConfig();
-    }
-  }, [isAuthenticated]);
-
-  const handleFileChange = async (
-    event: React.ChangeEvent<HTMLInputElement>
-  ) => {
-    const file = event.target.files?.[0];
+  const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const input = event.target;
+    const file = input.files?.[0];
+    input.value = ""; // allow picking the same file again
     if (!file) return;
 
-    if (!isAuthenticated) {
+    const ext = extensionOf(file.name);
+    if (allowed && !allowed.includes(ext)) {
       toast({
-        title: "Error",
-        description: "You must be logged in to upload images",
+        title: "File type not allowed",
+        description: `Allowed: ${allowed.map((e) => "." + e).join(", ")}`,
         variant: "destructive",
       });
       return;
     }
 
-    // Validate file type
-    const validTypes = ["image/jpeg", "image/png", "image/gif"];
-    if (!validTypes.includes(file.type)) {
-      toast({
-        title: "Invalid file type",
-        description: "Please upload a JPEG, PNG, or GIF file.",
-        variant: "destructive",
-      });
-      return;
-    }
-
-    // Validate file size using the config from backend
-    const maxSize = parseFileSize(maxFileSize);
-    if (file.size > maxSize) {
+    if (file.size > parseFileSize(maxFileSize)) {
       toast({
         title: "File too large",
         description: `Please upload a file smaller than ${maxFileSize}.`,
@@ -77,24 +81,20 @@ const Images = () => {
 
     setIsUploading(true);
     try {
-      // Upload the image
-      const uploadedImage = await uploadImage(file);
-
-      // Only set the new image after successful upload
-      setNewImage(uploadedImage);
-
+      const uploaded = await uploadImage(file);
+      await queryClient.invalidateQueries({ queryKey: ["images"] });
+      const elsewhere = (uploaded.kind === "file") !== (scope === "file");
       toast({
         title: "Success",
-        description: "Image uploaded successfully!",
+        description: elsewhere
+          ? `Uploaded! You'll find it under ${uploaded.kind === "file" ? "Files" : "Images"}.`
+          : "Uploaded successfully!",
       });
     } catch (error) {
       console.error("Upload error:", error);
       toast({
         title: "Upload failed",
-        description:
-          error instanceof Error
-            ? error.message
-            : "Failed to upload image. Please try again.",
+        description: (error as Error).message,
         variant: "destructive",
       });
     } finally {
@@ -102,47 +102,31 @@ const Images = () => {
     }
   };
 
-  // Helper function to parse file size string (e.g., "1MB" to bytes)
-  const parseFileSize = (sizeStr: string): number => {
-    const units: { [key: string]: number } = {
-      B: 1,
-      KB: 1024,
-      MB: 1024 * 1024,
-      GB: 1024 * 1024 * 1024,
-    };
-    const match = sizeStr.match(/^(\d+)([A-Z]+)$/);
-    if (!match) return 1024 * 1024; // Default to 1MB if parsing fails
-    const [, size, unit] = match;
-    return parseInt(size) * (units[unit] || 1);
-  };
-
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 mb-8">
         <div>
-          <h1 className="text-3xl font-bold tracking-tight">Images</h1>
-          <p className="text-muted-foreground">
-            Manage your hosted images and view their statistics
-          </p>
+          <h1 className="text-3xl font-bold tracking-tight">{PAGES[scope].title}</h1>
+          <p className="text-muted-foreground">{PAGES[scope].description}</p>
         </div>
         <div className="relative">
           <input
             type="file"
-            accept="image/jpeg,image/png,image/gif"
+            // explicit extensions: "image/jpeg" made the OS picker offer .jfif/.pjpeg/.pjp too
+            accept={allowed?.map((e) => "." + e).join(",")}
             onChange={handleFileChange}
             className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-            disabled={isUploading || !isAuthenticated}
+            disabled={isUploading}
+            aria-label="Upload file"
           />
-          <Button disabled={isUploading || !isAuthenticated}>
+          <Button disabled={isUploading} tabIndex={-1}>
             <UploadCloud className="mr-2 h-4 w-4" />
             {isUploading ? "Uploading..." : "Upload New"}
           </Button>
         </div>
       </div>
 
-      <Suspense fallback={<ImageGridLoading />}>
-        <ImageGrid newImage={newImage} isUploading={isUploading} />
-      </Suspense>
+      <ImageGrid scope={scope} isUploading={isUploading} />
     </div>
   );
 };

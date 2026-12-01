@@ -25,10 +25,8 @@ interface RecentView {
   imageId: number;
   imageUuid: string;
   ip: string;
-  country: string;
-  country_name?: string;
-  country_code?: string;
-  countryCode?: string;
+  country_name: string;
+  country_code: string;
   userAgent: string;
   viewedAt: string;
 }
@@ -48,9 +46,7 @@ export function RecentViewsTable() {
         const response = await getRecentViews();
         setData(response.views);
       } catch (err) {
-        setError(
-          err instanceof Error ? err.message : "Failed to fetch recent views"
-        );
+        setError((err as Error).message);
       } finally {
         setIsLoading(false);
       }
@@ -93,26 +89,27 @@ export function RecentViewsTable() {
 
   if (error) {
     return (
-      <Card className="w-full shadow-sm">
+      <Card className="w-full shadow-xs">
         <CardHeader className="pb-2">
           <CardTitle>Recent Views</CardTitle>
           <CardDescription>Below are the most recent views</CardDescription>
         </CardHeader>
         <CardContent>
-          <div className="text-red-500">Error: {error}</div>
+          <div className="h-[22rem] text-red-500">Error: {error}</div>
         </CardContent>
       </Card>
     );
   }
 
   return (
-    <Card className="w-full shadow-sm">
+    <Card className="w-full shadow-xs">
       <CardHeader className="pb-2">
         <CardTitle>Recent Views</CardTitle>
         <CardDescription>Below are the most recent views</CardDescription>
       </CardHeader>
       <CardContent>
-        <div className="overflow-x-auto -mx-6 px-6">
+        {/* fixed height (about 5 rows, the rest scrolls) so loading, empty and full look the same size */}
+        <div className="h-[22rem] overflow-auto -mx-6 px-6">
           <Table className="min-w-[600px]">
             <TableHeader>
               <TableRow className="hover:bg-transparent border-b border-border">
@@ -160,7 +157,7 @@ export function RecentViewsTable() {
                           </span>
                           <svg
                             xmlns="http://www.w3.org/2000/svg"
-                            className="h-4 w-4 ml-1 flex-shrink-0"
+                            className="h-4 w-4 ml-1 shrink-0"
                             fill="none"
                             viewBox="0 0 24 24"
                             stroke="currentColor"
@@ -177,10 +174,8 @@ export function RecentViewsTable() {
                     </TableCell>
                     <TableCell className="py-4">
                       <FlagIcon
-                        countryCode={
-                          view.country_code || view.countryCode || view.country
-                        }
-                        countryName={view.country_name || view.country}
+                        countryCode={view.country_code}
+                        countryName={view.country_name}
                         className="text-muted-foreground"
                       />
                     </TableCell>

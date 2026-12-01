@@ -62,7 +62,7 @@ const ImageDetailsSkeleton = () => {
       </div>
 
       {/* Recent Views Table */}
-      <Card className="w-full shadow-sm">
+      <Card className="w-full shadow-xs">
         <CardHeader className="pb-2">
           <Skeleton className="h-6 w-32 mb-1" /> {/* Table title */}
           <Skeleton className="h-4 w-48" /> {/* Table description */}

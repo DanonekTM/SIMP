@@ -1,14 +1,8 @@
 import { Button } from "@/components/ui/button";
 import { useNavigate } from "react-router-dom";
-import { getPageTitle } from "@/lib/seo";
-import { useEffect } from "react";
 
 export default function NotFound() {
   const navigate = useNavigate();
-
-  useEffect(() => {
-    document.title = getPageTitle("Page Not Found");
-  }, []);
 
   return (
     <div className="flex h-screen w-full flex-col items-center justify-center bg-background">

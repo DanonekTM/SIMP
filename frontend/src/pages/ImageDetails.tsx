@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Image as ImageType, ImageView } from "@/types";
@@ -6,7 +6,6 @@ import {
   getImageStats,
   updateImagePrivacy,
   deleteImage,
-  getAuthHeaders,
 } from "@/services/api";
 import { useToast } from "@/hooks/use-toast";
 import { formatDistanceToNow, parseISO } from "date-fns";
@@ -18,7 +17,7 @@ import {
   Unlock,
   Link as LinkIcon,
   Trash2,
-  Image,
+  Download,
 } from "lucide-react";
 import {
   Card,
@@ -35,10 +34,10 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { useAuth } from "@/context/AuthContext";
 import PrivacyDialog from "@/components/Images/PrivacyDialog";
 import DeleteDialog from "@/components/Images/DeleteDialog";
 import ImageDetailsSkeleton from "@/components/Images/ImageDetailsSkeleton";
+import UploadPreview from "@/components/Images/UploadPreview";
 import { FlagIcon } from "@/components/common/FlagIcon";
 
 const ImageDetails = () => {
@@ -47,20 +46,15 @@ const ImageDetails = () => {
   const [image, setImage] = useState<ImageType | null>(null);
   const [views, setViews] = useState<ImageView[]>([]);
   const [statsLoading, setStatsLoading] = useState(false);
-  const [imageLoading, setImageLoading] = useState(false);
-  const [imageError, setImageError] = useState<string | null>(null);
-  const [imageSrc, setImageSrc] = useState<string | null>(null);
   const [isPrivacyDialogOpen, setIsPrivacyDialogOpen] = useState(false);
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
+  const isFile = image?.kind === "file";
+  const listPath = isFile ? "/dashboard/files" : "/dashboard/images";
   const { toast } = useToast();
-  const { isAuthenticated } = useAuth();
-  const currentImageUuid = useRef<string | null>(null);
 
   useEffect(() => {
     let isMounted = true;
     const fetchImage = async () => {
-      if (!id) return;
-
       setStatsLoading(true);
       try {
         const imageId = parseInt(id);
@@ -103,108 +97,11 @@ const ImageDetails = () => {
     };
   }, [id, toast, navigate]);
 
-  useEffect(() => {
-    let isMounted = true;
-    let objectUrl: string | null = null;
-
-    const fetchImageBlob = async () => {
-      if (!image || !isAuthenticated) {
-        setImageSrc(null);
-        setImageError("Cannot load image: Authentication required.");
-        return;
-      }
-
-      if (image.uuid === currentImageUuid.current && imageSrc) return;
-
-      currentImageUuid.current = image.uuid;
-      setImageLoading(true);
-      setImageError(null);
-      setImageSrc(null);
-
-      try {
-        const response = await fetch(
-          `/api/proxy/${image.uuid}.${image.extension}`,
-          {
-            headers: getAuthHeaders(),
-            credentials: "include",
-          }
-        );
-
-        if (!response.ok) {
-          if (response.status === 401) {
-            throw new Error("Unauthorized: Please log in again.");
-          } else if (response.status === 404) {
-            throw new Error("Image not found on server.");
-          } else {
-            throw new Error(
-              `Failed to fetch image: ${response.status} ${response.statusText}`
-            );
-          }
-        }
-
-        const blob = await response.blob();
-        objectUrl = URL.createObjectURL(blob);
-        if (isMounted) {
-          setImageSrc(objectUrl);
-        }
-      } catch (error) {
-        if (isMounted) {
-          console.error("Error fetching image blob:", error);
-          setImageError(
-            error instanceof Error ? error.message : "Could not load image"
-          );
-        }
-      } finally {
-        if (isMounted) {
-          setImageLoading(false);
-        }
-      }
-    };
-
-    if (image) {
-      fetchImageBlob();
-    } else {
-      setImageSrc(null);
-      currentImageUuid.current = null;
-    }
-
-    return () => {
-      isMounted = false;
-      if (objectUrl) {
-        URL.revokeObjectURL(objectUrl);
-      }
-      currentImageUuid.current = null;
-    };
-  }, [image, isAuthenticated]);
-
-  const handleTogglePrivacy = async (isPrivate: boolean, password?: string) => {
-    if (!image || !isAuthenticated) {
-      toast({
-        title: "Error",
-        description: "You must be authenticated to change image privacy.",
-        variant: "destructive",
-      });
-      return;
-    }
-
+  const handleTogglePrivacy = async (isPrivate: boolean) => {
     try {
-      const updatedImage = await updateImagePrivacy(
-        image.id,
-        isPrivate,
-        password
-      );
-
-      setImage({
-        ...updatedImage,
-        url:
-          isPrivate && password
-            ? `/${updatedImage.uuid}.${updatedImage.extension}?key=${btoa(
-                password
-              )}`
-            : `/${updatedImage.uuid}.${updatedImage.extension}`,
-        isPrivate: updatedImage.is_private ?? updatedImage.isPrivate,
-        privateKey: updatedImage.private_key ?? updatedImage.privateKey ?? "",
-      });
+      // Server response carries the new key and the ready-made url
+      const updatedImage = await updateImagePrivacy(image!.id, isPrivate);
+      setImage({ ...image!, ...updatedImage });
 
       toast({
         title: isPrivate ? "Image is now private" : "Image is now public",
@@ -214,10 +111,7 @@ const ImageDetails = () => {
       });
     } catch (error) {
       console.error("Error updating image privacy:", error);
-      const errorMessage =
-        error instanceof Error
-          ? error.message
-          : "Failed to update image privacy";
+      const errorMessage = (error as Error).message;
       toast({
         title: "Error",
         description: errorMessage.includes("CSRF")
@@ -231,26 +125,16 @@ const ImageDetails = () => {
   };
 
   const handleDelete = async () => {
-    if (!image || !isAuthenticated) {
-      toast({
-        title: "Error",
-        description: "You must be authenticated to delete images.",
-        variant: "destructive",
-      });
-      return;
-    }
-
     try {
-      await deleteImage(image.uuid);
+      await deleteImage(image!.id);
       toast({
         title: "Success",
         description: "Image deleted successfully",
       });
-      navigate("/dashboard/images");
+      navigate(listPath);
     } catch (error) {
       console.error("Error deleting image:", error);
-      const errorMessage =
-        error instanceof Error ? error.message : "Failed to delete image";
+      const errorMessage = (error as Error).message;
       toast({
         title: "Error",
         description: errorMessage.includes("CSRF")
@@ -262,22 +146,14 @@ const ImageDetails = () => {
   };
 
   const handleShare = () => {
-    if (!image) return;
-    const url =
-      image.isPrivate && image.privateKey
-        ? `${window.location.origin}/${image.uuid}.${
-            image.extension
-          }?key=${btoa(image.privateKey)}`
-        : `${window.location.origin}/${image.uuid}.${image.extension}`;
-    navigator.clipboard.writeText(url);
+    navigator.clipboard.writeText(`${window.location.origin}${image!.url}`);
     toast({
       title: "Link copied",
       description: "Image link has been copied to clipboard",
     });
   };
 
-  const formatDate = (dateString: string | null | undefined): string => {
-    if (!dateString) return "Unknown";
+  const formatDate = (dateString: string): string => {
     try {
       const date = parseISO(dateString);
       return formatDistanceToNow(date, { addSuffix: true });
@@ -286,10 +162,10 @@ const ImageDetails = () => {
     }
   };
 
-  const formatBytes = (bytes: number, decimals = 2) => {
+  const formatBytes = (bytes: number) => {
     if (bytes === 0) return "0 Bytes";
     const k = 1024;
-    const dm = decimals < 0 ? 0 : decimals;
+    const dm = 2;
     const sizes = ["Bytes", "KB", "MB", "GB"];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
@@ -346,81 +222,65 @@ const ImageDetails = () => {
       <div className="flex items-center justify-between mb-6">
         <Button
           variant="outline"
-          onClick={() => navigate("/dashboard/images")}
+          onClick={() => navigate(listPath)}
           className="gap-2"
         >
-          <ArrowLeft className="h-4 w-4" /> Back to Images
+          <ArrowLeft className="h-4 w-4" /> Back to {isFile ? "Files" : "Images"}
         </Button>
 
-        {isAuthenticated && (
-          <div className="flex items-center space-x-2">
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={() => setIsPrivacyDialogOpen(true)}
-              className="h-8 w-8 rounded-full hover:bg-orange-100 hover:text-orange-600 dark:hover:bg-orange-900/30 dark:hover:text-orange-400 transition-colors"
-              title={image.isPrivate ? "Make Public" : "Make Private"}
-            >
-              {image.isPrivate ? (
-                <Unlock className="h-4 w-4" />
-              ) : (
-                <Lock className="h-4 w-4" />
-              )}
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={handleShare}
-              className="h-8 w-8 rounded-full hover:bg-blue-100 hover:text-blue-600 dark:hover:bg-blue-900/30 dark:hover:text-blue-400 transition-colors"
-              title="Copy Link"
-            >
-              <LinkIcon className="h-4 w-4" />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={() => setIsDeleteDialogOpen(true)}
-              className="h-8 w-8 rounded-full hover:bg-destructive hover:text-destructive-foreground transition-colors"
-              title="Delete"
-            >
-              <Trash2 className="h-4 w-4" />
-            </Button>
-          </div>
-        )}
+        <div className="flex items-center space-x-2">
+          <Button
+            asChild
+            variant="ghost"
+            size="icon"
+            className="h-8 w-8 rounded-full hover:bg-green-100 hover:text-green-700 dark:hover:bg-green-900/30 dark:hover:text-green-400 transition-colors"
+            title="Download"
+          >
+            <a href={`/api/proxy/${image.uuid}.${image.extension}`} download={image.filename}>
+              <Download className="h-4 w-4" />
+            </a>
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={() => setIsPrivacyDialogOpen(true)}
+            className="h-8 w-8 rounded-full hover:bg-orange-100 hover:text-orange-600 dark:hover:bg-orange-900/30 dark:hover:text-orange-400 transition-colors"
+            title={image.isPrivate ? "Make Public" : "Make Private"}
+          >
+            {image.isPrivate ? (
+              <Unlock className="h-4 w-4" />
+            ) : (
+              <Lock className="h-4 w-4" />
+            )}
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={handleShare}
+            className="h-8 w-8 rounded-full hover:bg-blue-100 hover:text-blue-600 dark:hover:bg-blue-900/30 dark:hover:text-blue-400 transition-colors"
+            title="Copy Link"
+          >
+            <LinkIcon className="h-4 w-4" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={() => setIsDeleteDialogOpen(true)}
+            className="h-8 w-8 rounded-full hover:bg-destructive hover:text-destructive-foreground transition-colors"
+            title="Delete"
+          >
+            <Trash2 className="h-4 w-4" />
+          </Button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2">
           <Card>
             <CardContent className="p-4 sm:p-6">
-              <div className="flex items-center justify-center bg-muted/40 rounded-md overflow-hidden h-auto max-h-[70vh]">
-                {imageLoading && (
-                  <Loader2 className="h-12 w-12 animate-spin text-muted-foreground" />
-                )}
-                {imageError && !imageLoading && (
-                  <div className="flex flex-col items-center text-destructive p-4">
-                    <AlertCircle className="h-10 w-10 mb-2" />
-                    <span className="text-sm font-medium">
-                      Error Loading Image
-                    </span>
-                    <span className="text-xs text-center">({imageError})</span>
-                  </div>
-                )}
-                {!imageLoading && !imageError && imageSrc && (
-                  <img
-                    src={imageSrc}
-                    alt={image.filename}
-                    className="max-w-full max-h-[calc(70vh-2rem)] object-contain"
-                  />
-                )}
-                {!imageLoading && !imageError && !imageSrc && (
-                  <div className="flex flex-col items-center text-muted-foreground p-4">
-                    <AlertCircle className="h-10 w-10 mb-2" />
-                    <span className="text-sm font-medium">
-                      Image not available
-                    </span>
-                  </div>
-                )}
+              {/* Fixed box: the image is letterboxed inside, so loading never shifts the layout */}
+              <div className="bg-muted/40 rounded-md overflow-hidden aspect-4/3 max-h-[70vh] w-full">
+                <UploadPreview key={image.uuid} image={image} className="object-contain" controls />
               </div>
             </CardContent>
           </Card>
@@ -473,7 +333,7 @@ const ImageDetails = () => {
         </div>
       </div>
 
-      <Card className="w-full shadow-sm">
+      <Card className="w-full shadow-xs">
         <CardHeader className="pb-2">
           <CardTitle>Recent Views</CardTitle>
           <CardDescription>View activity for this image</CardDescription>
@@ -510,8 +370,8 @@ const ImageDetails = () => {
                     >
                       <TableCell className="py-4">
                         <FlagIcon
-                          countryCode={view.country_code || "unknown"}
-                          countryName={view.country_name || view.country}
+                          countryCode={view.country_code}
+                          countryName={view.country_name}
                           className="text-muted-foreground"
                         />
                       </TableCell>
@@ -519,10 +379,10 @@ const ImageDetails = () => {
                         {view.ip}
                       </TableCell>
                       <TableCell className="py-4 text-muted-foreground">
-                        {detectBrowser(view.user_agent || view.userAgent)}
+                        {detectBrowser(view.user_agent)}
                       </TableCell>
                       <TableCell className="py-4 text-muted-foreground whitespace-nowrap">
-                        {formatDate(view.viewed_at || view.viewedAt)}
+                        {formatDate(view.viewed_at)}
                       </TableCell>
                     </TableRow>
                   ))}

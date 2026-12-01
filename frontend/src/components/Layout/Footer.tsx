@@ -1,5 +1,5 @@
 import React from "react";
-import { useToast } from "@/components/ui/use-toast";
+import { useToast } from "@/hooks/use-toast";
 
 const Footer: React.FC = () => {
   const year = new Date().getFullYear();
@@ -16,7 +16,7 @@ const Footer: React.FC = () => {
                 title: "About S.I.M.P",
                 description: (
                   <div>
-                    Running version: v1.0
+                    Running version: {import.meta.env.VITE_APP_VERSION}
                     <br />
                     GitHub:{" "}
                     <a
