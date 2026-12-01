@@ -1,0 +1,15 @@
+{
+  "temp-dir": ".nyc_output",
+  "report-dir": "coverage",
+  "reporter": [
+    "text-summary",
+    "text",
+    "html",
+    "json-summary"
+  ],
+  "check-coverage": true,
+  "statements": 100,
+  "branches": 100,
+  "functions": 100,
+  "lines": 100
+}
