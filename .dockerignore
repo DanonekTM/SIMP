@@ -1,0 +1,16 @@
+# Keep the build context small and avoid copying host-built artifacts over the
+# ones built inside the image (e.g. node_modules with native binaries for another OS).
+.git
+**/node_modules
+frontend/dist
+frontend/coverage
+frontend/.nyc_output
+frontend/test-results
+frontend/playwright-report
+backend/frontend/dist
+backend/storage
+backend/logs
+backend/coverage.out
+**/*.db
+docker/simp_app
+graphify-out

@@ -30,3 +30,8 @@ pids
 # Env files
 .env
 .env.*
+# graphify knowledge graph output
+graphify-out/
+
+# Test artifacts
+backend/coverage.out
