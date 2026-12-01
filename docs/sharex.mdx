@@ -87,6 +87,7 @@ Now that your custom uploader is working, let’s make sure your ShareX workflow
 
    - In ShareX, go to **Destinations** > **Image uploader**.
    - Select your newly created S.I.M.P uploader from the list. This ensures all future image uploads will use your S.I.M.P instance by default.
+   - Optionally do the same under **Destinations** > **File uploader** (and **Text uploader** if you allow `txt`). Screen recordings (MP4, WebM) play inline; PSD, XCF, TIFF and custom types get a `/file/...` download link. Only extensions in `storage.allowed_extensions` are accepted, and videos usually need a larger `max_file_size`.
 
 2. **Configure Post-Upload Actions**
 

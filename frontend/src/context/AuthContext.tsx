@@ -33,7 +33,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   // Check authentication on mount and set up refresh interval
   useEffect(() => {
     let isMounted = true;
-    let refreshInterval: NodeJS.Timeout;
+    let refreshInterval: ReturnType<typeof setInterval>;
 
     const checkAuth = async () => {
       try {
@@ -103,9 +103,10 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     };
   }, [navigate, location.pathname]);
 
+  // Deliberately doesn't touch isLoading: PublicRoute swaps the login form for a
+  // spinner while loading, which unmounted the form and lost its error message.
   const handleLogin = async (username: string, password: string) => {
     try {
-      setIsLoading(true);
       const response = await login(username, password);
       setIsAuthenticated(true);
       setUsername(response.username);
@@ -119,8 +120,6 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       setIsAuthenticated(false);
       setUsername(null);
       throw error;
-    } finally {
-      setIsLoading(false);
     }
   };
 
@@ -154,10 +153,5 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };
 
-export const useAuth = () => {
-  const context = useContext(AuthContext);
-  if (context === undefined) {
-    throw new Error("useAuth must be used within an AuthProvider");
-  }
-  return context;
-};
+// AuthProvider wraps the whole app in App.tsx
+export const useAuth = () => useContext(AuthContext)!;

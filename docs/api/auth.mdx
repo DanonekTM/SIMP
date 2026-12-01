@@ -6,6 +6,8 @@ icon: Lock
 
 Authentication is handled via secure HTTP-only cookies for JWT tokens and CSRF protection.
 
+The admin password is stored as a bcrypt hash. Databases created by older versions stored it in plain text; it is re-hashed automatically on the next successful login. Note that `user.password` in `config.yaml` is only used to create the user on first start, so changing it later has no effect on an existing database.
+
 ## POST /api/login
 
 Authenticate a user and receive authentication tokens via cookies.
@@ -57,7 +59,7 @@ curl -X POST \
 
 ## POST /api/logout
 
-Logout the current user by clearing authentication cookies.
+Log out by revoking **every** session of the user and clearing the cookies. Each JWT carries the user's token version, and logout increments it. Any copy of the old cookies (another browser, or a stolen token) stops working immediately, including its refresh token.
 
 - **Method:** POST
 - **Path:** `/api/logout`

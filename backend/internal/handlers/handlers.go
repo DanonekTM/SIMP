@@ -1,20 +1,25 @@
 package handlers
 
 import (
+	"bytes"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"sharex/internal/config"
+	"sharex/internal/filetypes"
 	"sharex/internal/middleware"
 	"sharex/internal/models"
 	"sharex/internal/storage"
@@ -25,14 +30,21 @@ type Handler struct {
 	config *config.Config
 	db     *storage.DB
 	logger *utils.Logger
+
+	// background view recording, see views.go
+	views  chan viewJob
+	seenMu sync.Mutex
+	seen   map[string]time.Time
 }
 
 func NewHandler(cfg *config.Config, db *storage.DB, logger *utils.Logger) *Handler {
-	return &Handler{
+	h := &Handler{
 		config: cfg,
 		db:     db,
 		logger: logger,
 	}
+	h.startViewRecorder()
+	return h
 }
 
 func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
@@ -55,7 +67,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if user == nil || user.Password != req.Password {
+	if user == nil || !h.db.CheckPassword(user, req.Password) {
 		h.logger.Warn("Invalid login attempt", map[string]interface{}{
 			"username": req.Username,
 		})
@@ -64,18 +76,10 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Generate token pair
-	accessToken, refreshToken, err := utils.GenerateTokenPair(user.Username, h.config.App.JWTSecret)
-	if err != nil {
-		h.logger.Error("Failed to generate tokens", map[string]interface{}{
-			"error":    err.Error(),
-			"username": user.Username,
-		})
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
+	accessToken, refreshToken := utils.GenerateTokenPair(user.Username, user.TokenVersion, h.config.App.JWTSecret)
 
 	// Set secure cookies
-	utils.SetTokenCookies(w, accessToken, refreshToken, h.config.App.Environment == "production")
+	utils.SetTokenCookies(w, accessToken, refreshToken, middleware.SecureCookies(h.config, r))
 
 	// Generate CSRF token
 	csrfToken := middleware.GenerateCSRFToken()
@@ -84,7 +88,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		Value:    csrfToken,
 		Path:     "/",
 		HttpOnly: false, // Needs to be accessible by JavaScript
-		Secure:   h.config.App.Environment == "production",
+		Secure:   middleware.SecureCookies(h.config, r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int((24 * time.Hour).Seconds()),
 	})
@@ -95,7 +99,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		Value:    h.config.App.UploadKey,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   h.config.App.Environment == "production",
+		Secure:   middleware.SecureCookies(h.config, r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int((24 * time.Hour).Seconds()),
 	})
@@ -119,14 +123,21 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Bump the token version so every JWT issued so far (this browser and any stolen copy) stops working
+	if err := h.db.RevokeSessions(middleware.Username(r)); err != nil {
+		h.logger.Error("Failed to revoke sessions", map[string]interface{}{"error": err.Error()})
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+
 	// Clear all auth cookies with proper attributes
-	utils.ClearTokenCookies(w, h.config.App.Environment == "production")
+	utils.ClearTokenCookies(w, middleware.SecureCookies(h.config, r))
 	http.SetCookie(w, &http.Cookie{
 		Name:     "csrf_token",
 		Value:    "",
 		Path:     "/",
 		HttpOnly: false,
-		Secure:   h.config.App.Environment == "production",
+		Secure:   middleware.SecureCookies(h.config, r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 	})
@@ -137,7 +148,7 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   h.config.App.Environment == "production",
+		Secure:   middleware.SecureCookies(h.config, r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 	})
@@ -154,28 +165,11 @@ func (h *Handler) RefreshToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	refreshToken := utils.GetTokenFromCookie(r, "refresh_token")
-	if refreshToken == "" {
-		http.Error(w, "No refresh token provided", http.StatusUnauthorized)
-		return
-	}
-
-	// Validate refresh token
-	claims, err := utils.ValidateToken(refreshToken, h.config.App.JWTSecret)
-	if err != nil || claims.TokenType != utils.RefreshToken {
+	claims, err := middleware.RefreshSession(w, r, h.db, h.config)
+	if err != nil {
 		http.Error(w, "Invalid refresh token", http.StatusUnauthorized)
 		return
 	}
-
-	// Generate new token pair
-	accessToken, newRefreshToken, err := utils.GenerateTokenPair(claims.Username, h.config.App.JWTSecret)
-	if err != nil {
-		http.Error(w, "Failed to generate new tokens", http.StatusInternalServerError)
-		return
-	}
-
-	// Set new cookies
-	utils.SetTokenCookies(w, accessToken, newRefreshToken, h.config.App.Environment == "production")
 
 	// Generate new CSRF token
 	csrfToken := middleware.GenerateCSRFToken()
@@ -184,7 +178,7 @@ func (h *Handler) RefreshToken(w http.ResponseWriter, r *http.Request) {
 		Value:    csrfToken,
 		Path:     "/",
 		HttpOnly: false, // Needs to be accessible by JavaScript
-		Secure:   h.config.App.Environment == "production",
+		Secure:   middleware.SecureCookies(h.config, r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int((24 * time.Hour).Seconds()),
 	})
@@ -205,20 +199,40 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Check file size
+	maxFileSize, err := h.config.GetMaxFileSize()
+	if err != nil {
+		h.logger.Error("Failed to parse max file size", map[string]interface{}{
+			"error": err.Error(),
+		})
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	// Cap the whole request so oversized bodies are rejected before being buffered/spooled to disk
+	r.Body = http.MaxBytesReader(w, r.Body, maxFileSize+1<<20)
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			http.Error(w, "File too large", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "Invalid multipart form", http.StatusBadRequest)
+		}
+		return
+	}
+
 	// Check upload key from both cookie and form value
 	uploadKeyCookie, cookieErr := r.Cookie("upload_key")
 	formKey := strings.TrimSpace(r.FormValue("key"))
 	expectedKey := strings.TrimSpace(strings.Trim(h.config.App.UploadKey, `"'`))
 
-	// Validate either cookie or form key matches
-	validCookie := cookieErr == nil && uploadKeyCookie.Value == expectedKey
-	validFormKey := formKey == expectedKey
+	validCookie := cookieErr == nil && secureEqual(uploadKeyCookie.Value, expectedKey)
+	validFormKey := secureEqual(formKey, expectedKey)
 
-	if !validCookie && !validFormKey {
+	if expectedKey == "" || (!validCookie && !validFormKey) {
 		h.logger.Warn("Invalid upload key", map[string]interface{}{
-			"provided_form_key": formKey,
-			"has_cookie":        cookieErr == nil,
-			"expected_key":      expectedKey,
+			"has_form_key": formKey != "",
+			"has_cookie":   cookieErr == nil,
+			"ip":           h.config.ClientIP().IP(r),
 		})
 		http.Error(w, "Invalid upload key", http.StatusUnauthorized)
 		return
@@ -227,7 +241,6 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 	// Try to get file from either "file" or "img" field
 	var file multipart.File
 	var header *multipart.FileHeader
-	var err error
 
 	// Try "img" first (ShareX uses this)
 	file, header, err = r.FormFile("img")
@@ -243,16 +256,6 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	defer file.Close()
-
-	// Check file size
-	maxFileSize, err := h.config.GetMaxFileSize()
-	if err != nil {
-		h.logger.Error("Failed to parse max file size", map[string]interface{}{
-			"error": err.Error(),
-		})
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
 
 	if header.Size > maxFileSize {
 		h.logger.Warn("File too large", map[string]interface{}{
@@ -274,17 +277,8 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Calculate current storage usage
-	var currentStorageSize int64
-	err = filepath.Walk(h.config.Storage.BasePath, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if !info.IsDir() {
-			currentStorageSize += info.Size()
-		}
-		return nil
-	})
+	// Current storage usage from the DB instead of walking the whole storage tree on every upload
+	currentStorageSize, err := h.db.GetStorageUsed()
 	if err != nil {
 		h.logger.Error("Failed to calculate storage usage", map[string]interface{}{
 			"error": err.Error(),
@@ -308,14 +302,7 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 
 	// Check file extension
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(header.Filename), "."))
-	allowed := false
-	for _, allowedExt := range h.config.Storage.AllowedExtensions {
-		if ext == allowedExt {
-			allowed = true
-			break
-		}
-	}
-	if !allowed {
+	if !h.config.ExtensionAllowed(ext) {
 		h.logger.Warn("File type not allowed", map[string]interface{}{
 			"extension": ext,
 			"filename":  header.Filename,
@@ -328,46 +315,19 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if filename already matches our UUID format
-	filename := strings.TrimSuffix(header.Filename, filepath.Ext(header.Filename))
-	re := regexp.MustCompile(h.config.App.UUIDFormat)
-	var uuid string
-
-	if re.MatchString(filename) {
-		// Check if this UUID already exists
-		existingImage, err := h.db.GetImage(filename)
-		if err != nil {
-			h.logger.Error("Failed to check existing image", map[string]interface{}{
-				"error": err.Error(),
-			})
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
-		}
-		if existingImage == nil {
-			// Use the existing UUID from filename
-			uuid = filename
-		} else {
-			// Generate new UUID if this one exists
-			uuid, err = utils.GenerateFormattedUUID(h.config.App.UUIDFormat)
-			if err != nil {
-				h.logger.Error("Failed to generate UUID", map[string]interface{}{
-					"error": err.Error(),
-				})
-				http.Error(w, "Internal server error", http.StatusInternalServerError)
-				return
-			}
-		}
-	} else {
-		// Generate new UUID
-		uuid, err = utils.GenerateFormattedUUID(h.config.App.UUIDFormat)
-		if err != nil {
-			h.logger.Error("Failed to generate UUID", map[string]interface{}{
-				"error": err.Error(),
-			})
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
-		}
+	// The extension is client-controlled; make sure the bytes really are that type
+	// (custom types from allowed_extensions have no signature and are always downloads)
+	fileType := filetypes.Lookup(ext)
+	head := make([]byte, filetypes.SniffLen)
+	n, _ := io.ReadFull(file, head)
+	if !fileType.Match(head[:n]) {
+		http.Error(w, fmt.Sprintf("File content is not a valid .%s file", ext), http.StatusBadRequest)
+		return
 	}
+
+	// Always a random slug. Uploaders used to be able to pick it by naming the file in the
+	// UUID format, which let them claim or guess URLs.
+	uuid := utils.GenerateFormattedUUID(h.config.App.UUIDFormat)
 
 	now := time.Now()
 	path := filepath.Join(
@@ -378,31 +338,9 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 		fmt.Sprintf("%s.%s", uuid, ext),
 	)
 
-	// Create directory if it doesn't exist
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		h.logger.Error("Failed to create directory", map[string]interface{}{
-			"error": err.Error(),
-			"path":  filepath.Dir(path),
-		})
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	// Create file
-	dst, err := os.Create(path)
-	if err != nil {
-		h.logger.Error("Failed to create file", map[string]interface{}{
-			"error": err.Error(),
-			"path":  path,
-		})
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-	defer dst.Close()
-
-	// Copy file
-	if _, err := io.Copy(dst, file); err != nil {
-		h.logger.Error("Failed to copy file", map[string]interface{}{
+	// the bytes already read for the content check come first, then the rest of the upload
+	if err := saveFile(path, io.MultiReader(bytes.NewReader(head[:n]), file)); err != nil {
+		h.logger.Error("Failed to save upload", map[string]interface{}{
 			"error": err.Error(),
 			"path":  path,
 		})
@@ -422,6 +360,7 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.db.CreateImage(image); err != nil {
+		os.Remove(path) // don't leave an orphan file that counts toward disk usage
 		h.logger.Error("Failed to create image record", map[string]interface{}{
 			"error": err.Error(),
 			"uuid":  uuid,
@@ -441,11 +380,12 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 		IsPrivate  bool   `json:"isPrivate"`
 		PrivateKey string `json:"privateKey,omitempty"`
 		Views      int64  `json:"views"`
+		Kind       string `json:"kind"`
 		URL        string `json:"url"`
 		FullLink   string `json:"full_link,omitempty"` // Full URL including domain
 	}
 
-	baseURL := fmt.Sprintf("/%s.%s", image.UUID, image.Extension)
+	baseURL := imageURL(image)
 	responseImage := jsonResponseImage{
 		ID:         image.ID,
 		UUID:       image.UUID,
@@ -456,206 +396,13 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 		IsPrivate:  image.IsPrivate,
 		PrivateKey: image.PrivateKey,
 		Views:      image.Views, // Should be 0 initially
+		Kind:       string(fileType.Kind),
 		URL:        baseURL,
-		FullLink:   fmt.Sprintf("http://%s%s", h.config.App.Domain, baseURL),
+		FullLink:   fmt.Sprintf("%s://%s%s", h.scheme(r), h.config.App.Domain, baseURL),
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(responseImage)
-}
-
-func (h *Handler) ServeProxyImage(w http.ResponseWriter, r *http.Request) {
-	// This endpoint requires authentication, which is handled by the middleware
-	path := strings.TrimPrefix(r.URL.Path, "/api/proxy/")
-	parts := strings.Split(path, ".")
-	if len(parts) != 2 {
-		http.Error(w, "Invalid image path", http.StatusBadRequest)
-		return
-	}
-
-	uuid, ext := parts[0], parts[1]
-	image, err := h.db.GetImage(uuid)
-	if err != nil {
-		h.logger.Error("Failed to get image", map[string]interface{}{
-			"error": err.Error(),
-			"uuid":  uuid,
-		})
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	if image == nil {
-		http.Error(w, "Image not found", http.StatusNotFound)
-		return
-	}
-
-	// Get file path
-	filePath := filepath.Join(
-		h.config.Storage.BasePath,
-		fmt.Sprintf("%d", image.UploadedAt.Year()),
-		fmt.Sprintf("%02d", image.UploadedAt.Month()),
-		fmt.Sprintf("%02d", image.UploadedAt.Day()),
-		fmt.Sprintf("%s.%s", uuid, ext),
-	)
-
-	// Check if file exists
-	if _, err := os.Stat(filePath); os.IsNotExist(err) {
-		http.Error(w, "Image not found", http.StatusNotFound)
-		return
-	}
-
-	// Set content type based on file extension
-	contentType := "image/jpeg" // default
-	switch strings.ToLower(ext) {
-	case "png":
-		contentType = "image/png"
-	case "gif":
-		contentType = "image/gif"
-	case "webp":
-		contentType = "image/webp"
-	case "jpg", "jpeg":
-		contentType = "image/jpeg"
-	}
-	w.Header().Set("Content-Type", contentType)
-
-	// Set cache control headers
-	w.Header().Set("Cache-Control", "private, no-cache, no-store, must-revalidate")
-	w.Header().Set("Pragma", "no-cache")
-	w.Header().Set("Expires", "0")
-
-	// Serve file
-	http.ServeFile(w, r, filePath)
-}
-
-func (h *Handler) ServeImage(w http.ResponseWriter, r *http.Request) {
-	// Extract UUID and extension from path
-	path := strings.TrimPrefix(r.URL.Path, "/")
-	parts := strings.Split(path, ".")
-	if len(parts) != 2 {
-		h.serveStaticFile(w, "404.html")
-		return
-	}
-
-	uuid, ext := parts[0], parts[1]
-
-	// Get image metadata from database
-	image, err := h.db.GetImage(uuid)
-	if err != nil {
-		h.logger.Error("Failed to get image", map[string]interface{}{
-			"error": err.Error(),
-			"uuid":  uuid,
-		})
-		h.serveStaticFile(w, "404.html")
-		return
-	}
-
-	// Check if image exists
-	if image == nil {
-		h.serveStaticFile(w, "404.html")
-		return
-	}
-
-	// Handle private image access
-	if image.IsPrivate {
-		key := r.URL.Query().Get("key")
-		if key == "" {
-			// No key provided for private image
-			h.serveStaticFile(w, "404.html")
-			return
-		}
-
-		// Decode base64 key
-		decodedKey, err := base64.StdEncoding.DecodeString(key)
-		if err != nil {
-			// Invalid base64 key
-			h.serveStaticFile(w, "404.html")
-			return
-		}
-
-		// Compare keys
-		if string(decodedKey) != image.PrivateKey {
-			// Key doesn't match
-			h.serveStaticFile(w, "404.html")
-			return
-		}
-	}
-
-	// Get file path
-	filePath := filepath.Join(
-		h.config.Storage.BasePath,
-		fmt.Sprintf("%d", image.UploadedAt.Year()),
-		fmt.Sprintf("%02d", image.UploadedAt.Month()),
-		fmt.Sprintf("%02d", image.UploadedAt.Day()),
-		fmt.Sprintf("%s.%s", uuid, ext),
-	)
-
-	// Check if file exists on disk
-	if _, err := os.Stat(filePath); os.IsNotExist(err) {
-		h.serveStaticFile(w, "404.html")
-		return
-	}
-
-	// Set content type based on file extension
-	contentType := "image/jpeg" // default
-	switch strings.ToLower(ext) {
-	case "png":
-		contentType = "image/png"
-	case "gif":
-		contentType = "image/gif"
-	case "webp":
-		contentType = "image/webp"
-	case "jpg", "jpeg":
-		contentType = "image/jpeg"
-	}
-	w.Header().Set("Content-Type", contentType)
-
-	// Set cache control headers
-	if image.IsPrivate {
-		w.Header().Set("Cache-Control", "private, no-cache, no-store, must-revalidate")
-		w.Header().Set("Pragma", "no-cache")
-		w.Header().Set("Expires", "0")
-	}
-
-	// Serve file
-	http.ServeFile(w, r, filePath)
-
-	// Record view if not from admin interface
-	referer := r.Header.Get("Referer")
-	if referer == "" || (!strings.Contains(referer, "/admin") && !strings.Contains(referer, "/images")) {
-		var country string
-		if h.config.App.EnableIPTracking {
-			// Get IP info
-			ipInfo, err := utils.GetIPInfo(r, h.config.App.IPInfoToken)
-			if err != nil {
-				h.logger.Error("Failed to get IP info", map[string]interface{}{
-					"error": err.Error(),
-					"ip":    utils.GetIPFromAddr(r),
-				})
-				country = "Unknown"
-			} else {
-				country = ipInfo.Country
-			}
-		} else {
-			country = "Unknown"
-		}
-
-		// Determine IP value based on tracking setting
-		var ip string
-		if h.config.App.EnableIPTracking {
-			ip = utils.GetIPFromAddr(r)
-		} else {
-			ip = "IP Tracking disabled"
-		}
-
-		// Record view with country information
-		if err := h.db.AddImageView(image.ID, ip, country, r.UserAgent()); err != nil {
-			h.logger.Error("Failed to record view", map[string]interface{}{
-				"error":    err.Error(),
-				"image_id": image.ID,
-				"ip":       utils.GetIPFromAddr(r),
-			})
-		}
-	}
 }
 
 func (h *Handler) DeleteImage(w http.ResponseWriter, r *http.Request) {
@@ -677,7 +424,7 @@ func (h *Handler) DeleteImage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.logger.Error("Failed to get image", map[string]interface{}{
 			"error": err.Error(),
-			"uuid":  image.UUID,
+			"id":    id,
 		})
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
@@ -697,8 +444,8 @@ func (h *Handler) DeleteImage(w http.ResponseWriter, r *http.Request) {
 		fmt.Sprintf("%s.%s", image.UUID, image.Extension),
 	)
 
-	// Delete file
-	if err := os.Remove(filePath); err != nil {
+	// Delete file (an already-missing file must not block removing the DB record)
+	if err := os.Remove(filePath); err != nil && !os.IsNotExist(err) {
 		h.logger.Error("Failed to delete file", map[string]interface{}{
 			"error": err.Error(),
 			"path":  filePath,
@@ -713,7 +460,6 @@ func (h *Handler) DeleteImage(w http.ResponseWriter, r *http.Request) {
 			"error": err.Error(),
 			"uuid":  image.UUID,
 		})
-		h.logger.Error("Failed to delete image record: %v", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -725,7 +471,7 @@ func (h *Handler) DeleteImage(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) serveStaticFile(w http.ResponseWriter, filename string) {
+func (h *Handler) serveStaticFile(w http.ResponseWriter, filename string, status int) {
 	filePath := filepath.Join("frontend", "static", filename)
 	content, err := os.ReadFile(filePath)
 	if err != nil {
@@ -737,19 +483,10 @@ func (h *Handler) serveStaticFile(w http.ResponseWriter, filename string) {
 		return
 	}
 
-	// Set appropriate content type based on file extension
-	ext := filepath.Ext(filename)
-	switch ext {
-	case ".html":
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	case ".css":
-		w.Header().Set("Content-Type", "text/css")
-	case ".js":
-		w.Header().Set("Content-Type", "application/javascript")
-	default:
-		w.Header().Set("Content-Type", "text/plain")
-	}
+	// only index.html and 404.html are served through here
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 
+	w.WriteHeader(status)
 	w.Write(content)
 }
 
@@ -765,15 +502,9 @@ var (
 		"/favicon.ico",
 		"/apple-touch-icon.png",
 		"/logo.svg",
+		"/theme.js",
 	}
 )
-
-func (h *Handler) handleCORS(w http.ResponseWriter) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-	w.WriteHeader(http.StatusOK)
-}
 
 func (h *Handler) tryServeFile(w http.ResponseWriter, r *http.Request, basePath string, stripPrefix string) bool {
 	filePath := filepath.Join(basePath, strings.TrimPrefix(r.URL.Path, stripPrefix))
@@ -790,10 +521,14 @@ func (h *Handler) ServeFrontend(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("X-XSS-Protection", "1; mode=block")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: blob:; font-src 'self' data:; connect-src 'self'")
+	// No inline or eval'd scripts anywhere (the static pages load /theme.js). Styles stay
+	// 'unsafe-inline': React components and recharts set style attributes.
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 
-	if r.Method == "OPTIONS" {
-		h.handleCORS(w)
+	// Cross-origin API access is handled by CORSMiddleware; pages need no CORS headers.
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
@@ -843,8 +578,7 @@ func (h *Handler) ServeFrontend(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			// Otherwise return 404
-			w.WriteHeader(http.StatusNotFound)
-			h.serveStaticFile(w, "404.html")
+			h.serveStaticFile(w, "404.html", http.StatusNotFound)
 			return
 		}
 
@@ -864,13 +598,12 @@ func (h *Handler) ServeFrontend(w http.ResponseWriter, r *http.Request) {
 
 	// Serve index.html for root path
 	if r.URL.Path == "/" {
-		h.serveStaticFile(w, "index.html")
+		h.serveStaticFile(w, "index.html", http.StatusOK)
 		return
 	}
 
 	// Serve 404.html for non-existent paths
-	w.WriteHeader(http.StatusNotFound)
-	h.serveStaticFile(w, "404.html")
+	h.serveStaticFile(w, "404.html", http.StatusNotFound)
 }
 
 func contains(slice []string, item string) bool {
@@ -920,7 +653,7 @@ func (h *Handler) ListImages(w http.ResponseWriter, r *http.Request) {
 	dateTo := r.URL.Query().Get("to")
 
 	// Get images from database
-	images, err := h.db.ListImages(imageType, dateFrom, dateTo)
+	all, err := h.db.ListImages(dateFrom, dateTo)
 	if err != nil {
 		h.logger.Error("Failed to list images: %v", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
@@ -938,7 +671,15 @@ func (h *Handler) ListImages(w http.ResponseWriter, r *http.Request) {
 		IsPrivate  bool   `json:"isPrivate"`
 		PrivateKey string `json:"privateKey,omitempty"`
 		Views      int64  `json:"views"`
+		Kind       string `json:"kind"`
 		URL        string `json:"url"`
+	}
+
+	var images []models.Image
+	for _, img := range all {
+		if matchesType(img.Extension, imageType) {
+			images = append(images, img)
+		}
 	}
 
 	imagesWithURL := make([]ImageWithURL, len(images))
@@ -946,14 +687,7 @@ func (h *Handler) ListImages(w http.ResponseWriter, r *http.Request) {
 		// Format the date to ISO 8601 without timezone
 		formattedDate := img.UploadedAt.Format("2006-01-02T15:04:05")
 
-		// Create base URL
-		baseURL := fmt.Sprintf("/%s.%s", img.UUID, img.Extension)
-
-		// Add private key to URL if image is private
-		url := baseURL
-		if img.IsPrivate && img.PrivateKey != "" {
-			url = fmt.Sprintf("%s?key=%s", baseURL, base64.StdEncoding.EncodeToString([]byte(img.PrivateKey)))
-		}
+		url := imageURL(&img)
 
 		imagesWithURL[i] = ImageWithURL{
 			ID:         img.ID,
@@ -965,6 +699,7 @@ func (h *Handler) ListImages(w http.ResponseWriter, r *http.Request) {
 			IsPrivate:  img.IsPrivate,
 			PrivateKey: img.PrivateKey,
 			Views:      img.Views,
+			Kind:       string(filetypes.Lookup(img.Extension).Kind),
 			URL:        url,
 		}
 	}
@@ -1034,27 +769,14 @@ func (h *Handler) GetImageStats(w http.ResponseWriter, r *http.Request) {
 		IsPrivate  bool   `json:"isPrivate"`
 		PrivateKey string `json:"privateKey,omitempty"`
 		Views      int64  `json:"views"`
+		Kind       string `json:"kind"`
+		URL        string `json:"url"`
 	}
 
 	// Format views with string dates
 	formattedViews := make([]jsonImageView, len(viewsData))
 	for i, v := range viewsData {
-		countryCode := v.Country
-		countryName := "Unknown"
-
-		// Convert country code to country name using CountryCodeMap
-		for name, code := range CountryCodeMap {
-			if strings.EqualFold(code, countryCode) {
-				countryName = name
-				break
-			}
-		}
-
-		// If country code is empty or "unknown", use "Unknown" as country name
-		if countryCode == "" || strings.EqualFold(countryCode, "unknown") {
-			countryCode = "unknown"
-			countryName = "Unknown"
-		}
+		countryCode, countryName := country(v.Country)
 
 		formattedViews[i] = jsonImageView{
 			ID:          v.ID,
@@ -1078,6 +800,8 @@ func (h *Handler) GetImageStats(w http.ResponseWriter, r *http.Request) {
 		IsPrivate:  image.IsPrivate,
 		PrivateKey: image.PrivateKey,
 		Views:      image.Views,
+		Kind:       string(filetypes.Lookup(image.Extension).Kind),
+		URL:        imageURL(image),
 	}
 
 	// Encode the response with formatted data
@@ -1117,8 +841,7 @@ func (h *Handler) TogglePrivacy(w http.ResponseWriter, r *http.Request) {
 
 	// Parse request body
 	var req struct {
-		IsPrivate bool   `json:"isPrivate"`
-		Password  string `json:"password,omitempty"`
+		IsPrivate bool `json:"isPrivate"`
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1129,16 +852,10 @@ func (h *Handler) TogglePrivacy(w http.ResponseWriter, r *http.Request) {
 	// Update privacy status
 	image.IsPrivate = req.IsPrivate
 
-	// Handle private key
+	// Private images get a random, unguessable access key (previously a user-typed password)
+	image.PrivateKey = ""
 	if req.IsPrivate {
-		if req.Password == "" {
-			http.Error(w, "Password is required for private images", http.StatusBadRequest)
-			return
-		}
-		// Store the password as the private key
-		image.PrivateKey = req.Password
-	} else {
-		image.PrivateKey = ""
+		image.PrivateKey = utils.GeneratePrivateKey()
 	}
 
 	// Update in database
@@ -1160,7 +877,8 @@ func (h *Handler) TogglePrivacy(w http.ResponseWriter, r *http.Request) {
 		"isPrivate":  image.IsPrivate,
 		"privateKey": image.PrivateKey,
 		"views":      image.Views,
-		"url":        fmt.Sprintf("/%s.%s", image.UUID, image.Extension),
+		"kind":       string(filetypes.Lookup(image.Extension).Kind),
+		"url":        imageURL(image),
 	})
 }
 
@@ -1170,51 +888,15 @@ func (h *Handler) VerifyToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get access token from cookie
-	accessToken := utils.GetTokenFromCookie(r, "access_token")
-	if accessToken == "" {
-		http.Error(w, "No access token found", http.StatusUnauthorized)
-		return
-	}
-
-	// Validate token
-	claims, err := utils.ValidateToken(accessToken, h.config.App.JWTSecret)
+	claims, err := middleware.CheckToken(h.db, h.config, utils.GetTokenFromCookie(r, "access_token"), utils.AccessToken)
 	if err != nil {
-		if refreshToken := utils.GetTokenFromCookie(r, "refresh_token"); refreshToken != "" {
-			// Try to refresh the token
-			refreshClaims, err := utils.ValidateToken(refreshToken, h.config.App.JWTSecret)
-			if err != nil || refreshClaims.TokenType != utils.RefreshToken {
-				http.Error(w, "Invalid refresh token", http.StatusUnauthorized)
-				return
-			}
-
-			// Generate new token pair
-			newAccessToken, newRefreshToken, err := utils.GenerateTokenPair(refreshClaims.Username, h.config.App.JWTSecret)
-			if err != nil {
-				http.Error(w, "Failed to generate new tokens", http.StatusInternalServerError)
-				return
-			}
-
-			// Set new cookies
-			utils.SetTokenCookies(w, newAccessToken, newRefreshToken, h.config.App.Environment == "production")
-
-			// Return the username
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]string{
-				"username": refreshClaims.Username,
-			})
+		// Access token missing, expired or revoked: fall back to the refresh token
+		if claims, err = middleware.RefreshSession(w, r, h.db, h.config); err != nil {
+			http.Error(w, "Not authenticated", http.StatusUnauthorized)
 			return
 		}
-		http.Error(w, "Invalid access token", http.StatusUnauthorized)
-		return
 	}
 
-	if claims.TokenType != utils.AccessToken {
-		http.Error(w, "Invalid token type", http.StatusUnauthorized)
-		return
-	}
-
-	// Return the username in the response
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{
 		"username": claims.Username,
@@ -1231,16 +913,7 @@ func (h *Handler) GetDiskUsage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
 	// Calculate application storage usage
-	var appStorageSize int64
-	err := filepath.Walk(h.config.Storage.BasePath, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if !info.IsDir() {
-			appStorageSize += info.Size()
-		}
-		return nil
-	})
+	appStorageSize, err := h.db.GetStorageUsed()
 	if err != nil {
 		h.logger.Error("Failed to calculate application storage usage", map[string]interface{}{
 			"error": err.Error(),
@@ -1314,24 +987,20 @@ func (h *Handler) GetViewsData(w http.ResponseWriter, r *http.Request) {
 	views := make([]models.ViewsData, 30)
 	now := time.Now()
 
+	counts, err := h.db.GetViewsSince(now.AddDate(0, 0, -30).Format("2006-01-02"))
+	if err != nil {
+		h.logger.Error("Failed to get views data", map[string]interface{}{
+			"error": err.Error(),
+		})
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+
 	for i := 29; i >= 0; i-- {
-		date := now.AddDate(0, 0, -i)
-		dateStr := date.Format("2006-01-02")
-
-		// Get views for this date from the database
-		viewsForDate, err := h.db.GetViewsForDate(dateStr)
-		if err != nil {
-			h.logger.Error("Failed to get views for date", map[string]interface{}{
-				"error": err.Error(),
-				"date":  dateStr,
-			})
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
-		}
-
+		dateStr := now.AddDate(0, 0, -i).Format("2006-01-02")
 		views[29-i] = models.ViewsData{
 			Date:  dateStr,
-			Views: viewsForDate,
+			Views: counts[dateStr],
 		}
 	}
 
@@ -1357,16 +1026,14 @@ func (h *Handler) GetCountryViews(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if countryViews == nil {
-		countryViews = []models.CountryViews{}
-	}
-
 	// Format response to match frontend type
 	response := make([]map[string]interface{}, len(countryViews))
 	for i, cv := range countryViews {
+		// Previously "code" was always empty, so every country showed as Unknown
+		code, name := country(cv.Country)
 		response[i] = map[string]interface{}{
-			"country":    cv.Country,
-			"code":       cv.Code,
+			"country":    name,
+			"code":       code,
 			"views":      cv.Views,
 			"percentage": cv.Percentage,
 		}
@@ -1375,71 +1042,9 @@ func (h *Handler) GetCountryViews(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(response)
 }
 
-func (h *Handler) GetImageById(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	// Get image ID from path
-	path := strings.TrimPrefix(r.URL.Path, "/api/stats/")
-	id, err := strconv.ParseInt(path, 10, 64)
-	if err != nil {
-		http.Error(w, "Invalid image ID", http.StatusBadRequest)
-		return
-	}
-
-	// Get image from database
-	image, err := h.db.GetImageByID(id)
-	if err != nil {
-		h.logger.Error("Failed to get image: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	if image == nil {
-		http.Error(w, "Image not found", http.StatusNotFound)
-		return
-	}
-
-	// Create base URL
-	baseURL := fmt.Sprintf("/%s.%s", image.UUID, image.Extension)
-
-	// Add private key to URL if image is private
-	url := baseURL
-	if image.IsPrivate && image.PrivateKey != "" {
-		url = fmt.Sprintf("%s?key=%s", baseURL, base64.StdEncoding.EncodeToString([]byte(image.PrivateKey)))
-	}
-
-	// Format the date
-	formattedDate := image.UploadedAt.Format("2006-01-02T15:04:05")
-
-	// Return image with URL
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"id":         image.ID,
-		"uuid":       image.UUID,
-		"filename":   image.Filename,
-		"extension":  image.Extension,
-		"size":       image.Size,
-		"uploadedAt": formattedDate,
-		"isPrivate":  image.IsPrivate,
-		"privateKey": image.PrivateKey,
-		"views":      image.Views,
-		"url":        url,
-	})
-}
-
 func (h *Handler) GetConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	if h.config == nil {
-		h.logger.Error("Invalid config structure", map[string]interface{}{
-			"error": "config is nil",
-		})
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
@@ -1447,6 +1052,7 @@ func (h *Handler) GetConfig(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"enable_ip_tracking": h.config.App.EnableIPTracking,
 		"max_file_size":      h.config.App.MaxFileSize,
+		"allowed_extensions": h.config.Storage.AllowedExtensions,
 	})
 }
 
@@ -1473,22 +1079,7 @@ func (h *Handler) GetRecentViews(w http.ResponseWriter, r *http.Request) {
 	// Format views with string dates
 	formattedViews := make([]map[string]interface{}, len(views))
 	for i, v := range views {
-		countryCode := v.Country
-		countryName := "Unknown"
-
-		// Convert country code to country name using CountryCodeMap
-		for name, code := range CountryCodeMap {
-			if strings.EqualFold(code, countryCode) {
-				countryName = name
-				break
-			}
-		}
-
-		// If country code is empty or "unknown", use "Unknown" as country name
-		if countryCode == "" || strings.EqualFold(countryCode, "unknown") {
-			countryCode = "unknown"
-			countryName = "Unknown"
-		}
+		countryCode, countryName := country(v.Country)
 
 		formattedViews[i] = map[string]interface{}{
 			"id":           v.ID,
@@ -1506,4 +1097,51 @@ func (h *Handler) GetRecentViews(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"views": formattedViews,
 	})
+}
+
+func secureEqual(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// imageURL is the public link; private images carry their access key, base64-encoded.
+// Files browsers can't display are only served as downloads under /file/.
+func imageURL(img *models.Image) string {
+	u := fmt.Sprintf("/%s.%s", img.UUID, img.Extension)
+	if filetypes.Lookup(img.Extension).Kind == filetypes.File {
+		u = "/file" + u
+	}
+	if img.IsPrivate && img.PrivateKey != "" {
+		u += "?key=" + url.QueryEscape(base64.StdEncoding.EncodeToString([]byte(img.PrivateKey)))
+	}
+	return u
+}
+
+func validPrivateKey(key, stored string) bool {
+	if key == "" || stored == "" {
+		return false
+	}
+	// Older links were not URL-escaped, so a '+' in the base64 arrives as a space
+	decoded, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(key, " ", "+"))
+	return err == nil && secureEqual(string(decoded), stored)
+}
+
+func (h *Handler) scheme(r *http.Request) string {
+	if middleware.SecureCookies(h.config, r) {
+		return "https"
+	}
+	return "http"
+}
+
+// saveFile writes src to path, creating the date directories. Close is checked too: a failed
+// final flush would otherwise leave a truncated file behind a successful-looking upload.
+func saveFile(path string, src io.Reader) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	dst, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(dst, src)
+	return errors.Join(err, dst.Close())
 }

@@ -18,13 +18,14 @@ import {
 
 const RecentViewsTableSkeleton: React.FC = () => {
   return (
-    <Card className="w-full shadow-sm">
+    <Card className="w-full shadow-xs">
       <CardHeader className="pb-2">
         <CardTitle>Recent Views</CardTitle>
         <CardDescription>Below are the most recent views</CardDescription>
       </CardHeader>
       <CardContent>
-        <div className="overflow-x-auto -mx-6 px-6">
+        {/* fixed height (about 5 rows, the rest scrolls) so loading, empty and full look the same size */}
+        <div className="h-[22rem] overflow-auto -mx-6 px-6">
           <Table className="min-w-[600px]">
             <TableHeader>
               <TableRow className="hover:bg-transparent border-b border-border">
@@ -56,7 +57,7 @@ const RecentViewsTableSkeleton: React.FC = () => {
                     <TableCell className="font-medium py-4">
                       <div className="flex items-center truncate max-w-[160px]">
                         <Skeleton className="h-5 w-36" />
-                        <div className="h-4 w-4 ml-1 flex-shrink-0">
+                        <div className="h-4 w-4 ml-1 shrink-0">
                           <Skeleton className="h-4 w-4 rounded" />
                         </div>
                       </div>

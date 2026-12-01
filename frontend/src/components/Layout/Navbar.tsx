@@ -1,13 +1,19 @@
 import { useTheme } from "@/context/ThemeContext";
 import { useAuth } from "@/context/AuthContext";
 import { Button } from "@/components/ui/button";
-import { Moon, Sun, BarChart, Image, Power, Menu, X } from "lucide-react";
+import { Moon, Sun, BarChart, Image, FileArchive, Power, Menu, X } from "lucide-react";
 import { Link, useLocation } from "react-router-dom";
 import React, { useState, useEffect } from "react";
 
+const NAV_ITEMS = [
+  { to: "/dashboard", label: "Dashboard", icon: BarChart },
+  { to: "/dashboard/images", label: "Images", icon: Image },
+  { to: "/dashboard/files", label: "Files", icon: FileArchive },
+];
+
 const Navbar = () => {
   const { theme, toggleTheme } = useTheme();
-  const { user, logout } = useAuth();
+  const { username, logout } = useAuth();
   const location = useLocation();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
@@ -48,86 +54,53 @@ const Navbar = () => {
     setIsMobileMenuOpen(!isMobileMenuOpen);
   };
 
-  const DesktopNavLinks = () => (
-    <>
-      {isActive("/dashboard") ? (
+  const DesktopNavLinks = () =>
+    NAV_ITEMS.map(({ to, label, icon: Icon }) =>
+      isActive(to) ? (
         <span
+          key={to}
           className={`${linkBaseClasses} ${desktopActiveClasses}`}
           aria-current="page"
         >
-          <BarChart className="h-4 w-4" />
-          <span>Dashboard</span>
+          <Icon className="h-4 w-4" />
+          <span>{label}</span>
         </span>
       ) : (
         <Link
-          to="/dashboard"
+          key={to}
+          to={to}
           className={`${linkBaseClasses} ${desktopInactiveClasses}`}
-          onClick={(e) => handleLinkClick(e, "/dashboard")}
+          onClick={(e) => handleLinkClick(e, to)}
         >
-          <BarChart className="h-4 w-4" />
-          <span>Dashboard</span>
+          <Icon className="h-4 w-4" />
+          <span>{label}</span>
         </Link>
-      )}
-
-      {isActive("/dashboard/images") ? (
-        <span
-          className={`${linkBaseClasses} ${desktopActiveClasses}`}
-          aria-current="page"
-        >
-          <Image className="h-4 w-4" />
-          <span>Images</span>
-        </span>
-      ) : (
-        <Link
-          to="/dashboard/images"
-          className={`${linkBaseClasses} ${desktopInactiveClasses}`}
-          onClick={(e) => handleLinkClick(e, "/dashboard/images")}
-        >
-          <Image className="h-4 w-4" />
-          <span>Images</span>
-        </Link>
-      )}
-    </>
-  );
+      )
+    );
 
   const MobileNavLinks = () => (
     <div className="flex flex-col w-full space-y-1">
-      {isActive("/dashboard") ? (
-        <span
-          className={`text-sm font-medium flex items-center space-x-2 py-2 px-3 rounded-md ${mobileActiveClasses} w-full`}
-          aria-current="page"
-        >
-          <BarChart className="h-4 w-4" />
-          <span>Dashboard</span>
-        </span>
-      ) : (
-        <Link
-          to="/dashboard"
-          className={`text-sm font-medium flex items-center space-x-2 py-2 px-3 rounded-md hover:bg-muted ${mobileInactiveClasses} w-full`}
-          onClick={(e) => handleLinkClick(e, "/dashboard")}
-        >
-          <BarChart className="h-4 w-4" />
-          <span>Dashboard</span>
-        </Link>
-      )}
-
-      {isActive("/dashboard/images") ? (
-        <span
-          className={`text-sm font-medium flex items-center space-x-2 py-2 px-3 rounded-md ${mobileActiveClasses} w-full`}
-          aria-current="page"
-        >
-          <Image className="h-4 w-4" />
-          <span>Images</span>
-        </span>
-      ) : (
-        <Link
-          to="/dashboard/images"
-          className={`text-sm font-medium flex items-center space-x-2 py-2 px-3 rounded-md hover:bg-muted ${mobileInactiveClasses} w-full`}
-          onClick={(e) => handleLinkClick(e, "/dashboard/images")}
-        >
-          <Image className="h-4 w-4" />
-          <span>Images</span>
-        </Link>
+      {NAV_ITEMS.map(({ to, label, icon: Icon }) =>
+        isActive(to) ? (
+          <span
+            key={to}
+            className={`text-sm font-medium flex items-center space-x-2 py-2 px-3 rounded-md ${mobileActiveClasses} w-full`}
+            aria-current="page"
+          >
+            <Icon className="h-4 w-4" />
+            <span>{label}</span>
+          </span>
+        ) : (
+          <Link
+            key={to}
+            to={to}
+            className={`text-sm font-medium flex items-center space-x-2 py-2 px-3 rounded-md hover:bg-muted ${mobileInactiveClasses} w-full`}
+            onClick={(e) => handleLinkClick(e, to)}
+          >
+            <Icon className="h-4 w-4" />
+            <span>{label}</span>
+          </Link>
+        )
       )}
     </div>
   );
@@ -149,7 +122,7 @@ const Navbar = () => {
 
           {/* Desktop Navigation */}
           <nav className="hidden md:flex items-center space-x-4">
-            <DesktopNavLinks />
+            {DesktopNavLinks()}
           </nav>
 
           <div className="flex items-center space-x-2">
@@ -173,7 +146,7 @@ const Navbar = () => {
               onClick={logout}
               className="h-9 w-9"
               aria-label="Log out"
-              title={`Log out ${user?.username || ""}`}
+              title={`Log out ${username}`}
             >
               <Power className="h-4 w-4" />
             </Button>
@@ -232,7 +205,7 @@ const Navbar = () => {
 
           {/* Menu Content */}
           <div className="p-2">
-            <MobileNavLinks />
+            {MobileNavLinks()}
           </div>
         </div>
       </div>

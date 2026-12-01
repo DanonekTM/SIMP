@@ -11,8 +11,15 @@ All non-API routes are handled by the frontend or static file handler.
 
 ## Behavior
 
-- Requests to `/api/*` are handled by the API.
-- Requests to `/[uuid].[ext]` are handled as image access.
-- All other requests serve the frontend (e.g., Single Page App, static assets).
+- `/api/*` is handled by the API.
+- `/file/<slug>.<ext>` serves download-only files (PSD, XCF, TIFF, MPEG and custom extensions) as attachments. See [Images](/docs/api/images).
+- `/<slug>.<ext>` serves an image or video inline. If the upload is a download-only file, it redirects (301) to its `/file/` URL. Private uploads need their `?key=`.
+- `/admin/*` serves the admin app from `frontend/dist`. Unknown paths under `/admin/` get its `index.html`, so client-side routes work on refresh:
+  - `/admin/` — login
+  - `/admin/dashboard` — statistics overview
+  - `/admin/dashboard/images` — images and videos, as a grid of cards
+  - `/admin/dashboard/files` — download-only files, as a list
+  - `/admin/dashboard/images/<id>` — statistics and actions for one upload (images and files)
+- `/` and the other static pages (`404.html`, `theme.js`, logo, favicon) come from `frontend/static`. Anything else gets the 404 page with a real 404 status.
 
 ![Frontend routing diagram](/routing.png)

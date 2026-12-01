@@ -18,7 +18,7 @@ import { Calendar as CalendarComponent } from "@/components/ui/calendar";
 import { cn } from "@/lib/utils";
 
 export type DateRange = { from: Date | undefined; to: Date | undefined };
-export type ImageType = "all" | "gif" | "image";
+export type ImageType = "all" | "gif" | "image" | "video";
 
 interface ImageFiltersProps {
   dateRange: DateRange;
@@ -26,6 +26,8 @@ interface ImageFiltersProps {
   selectedType: ImageType;
   setSelectedType: (type: ImageType) => void;
   onClear: () => void;
+  /** The Files page has no type filter */
+  showTypeFilter: boolean;
 }
 
 const ImageFilters = ({
@@ -34,6 +36,7 @@ const ImageFilters = ({
   selectedType,
   setSelectedType,
   onClear,
+  showTypeFilter,
 }: ImageFiltersProps) => {
   const [tempDateRange, setTempDateRange] = useState<DateRange>({
     from: dateRange.from,
@@ -46,6 +49,11 @@ const ImageFilters = ({
     dateRange.from !== undefined ||
     dateRange.to !== undefined ||
     selectedType !== "all";
+
+  // "Nov 12, 2026" for a single day, "Nov 12, 2026 - Nov 13, 2026" for a range
+  const rangeLabel = dateRange.from
+    ? [...new Set([dateRange.from, dateRange.to].filter(Boolean).map((d) => format(d!, "LLL dd, y")))].join(" - ")
+    : null;
 
   // Handle date range popover open/close
   const handleOpenChange = (open: boolean) => {
@@ -68,23 +76,12 @@ const ImageFilters = ({
         <PopoverTrigger asChild>
           <Button variant="outline" className="min-w-[240px] justify-start">
             <Calendar className="mr-2 h-4 w-4" />
-            {dateRange.from ? (
-              dateRange.to ? (
-                <>
-                  {format(dateRange.from, "LLL dd, y")} -{" "}
-                  {format(dateRange.to, "LLL dd, y")}
-                </>
-              ) : (
-                format(dateRange.from, "LLL dd, y")
-              )
-            ) : (
-              <span>Pick a date range</span>
-            )}
+            {rangeLabel ?? <span>Pick a date range</span>}
           </Button>
         </PopoverTrigger>
         <PopoverContent className="w-auto p-0" align="start">
           <CalendarComponent
-            initialFocus
+            autoFocus
             mode="range"
             defaultMonth={tempDateRange.from}
             selected={{
@@ -103,6 +100,7 @@ const ImageFilters = ({
         </PopoverContent>
       </Popover>
 
+      {showTypeFilter && (
       <Select
         value={selectedType}
         onValueChange={(value) => {
@@ -116,8 +114,10 @@ const ImageFilters = ({
           <SelectItem value="all">All</SelectItem>
           <SelectItem value="gif">GIFs</SelectItem>
           <SelectItem value="image">Images</SelectItem>
+          <SelectItem value="video">Videos</SelectItem>
         </SelectContent>
       </Select>
+      )}
 
       {hasActiveFilters && (
         <Button

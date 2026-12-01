@@ -22,3 +22,13 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Playwright / coverage
+/test-results/
+/playwright-report/
+/blob-report/
+/.nyc_output/
+/coverage/
+
+# TypeScript incremental build cache
+*.tsbuildinfo

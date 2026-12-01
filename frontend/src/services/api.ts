@@ -16,7 +16,7 @@ const handleResponse = async <T>(response: Response): Promise<T> => {
   const contentType = response.headers.get("content-type");
   
   if (!response.ok) {
-    let errorMessage = "Unknown error";
+    let errorMessage: string;
     if (contentType?.includes("application/json")) {
       const errorData = await response.json();
       errorMessage = errorData.error || `HTTP error ${response.status}`;
@@ -140,8 +140,7 @@ export const getImages = async (
   if (dateFrom) params.append("from", dateFrom);
   if (dateTo) params.append("to", dateTo);
 
-  const queryString = params.toString();
-  const url = `${API_BASE_URL}/list${queryString ? `?${queryString}` : ""}`;
+  const url = `${API_BASE_URL}/list?${params}`;
 
   const response = await fetch(url, {
     headers: getAuthHeaders(),
@@ -151,17 +150,9 @@ export const getImages = async (
   return data.images;
 };
 
-export const getImage = async (uuid: string): Promise<Image> => {
-  const response = await fetch(`${API_BASE_URL}/images/${uuid}`, {
-    headers: getAuthHeaders(),
-    credentials: "include",
-  });
-  return handleResponse<Image>(response);
-};
-
-export const deleteImage = async (uuid: string): Promise<void> => {
+export const deleteImage = async (id: number): Promise<void> => {
   return handleCSRFError(async () => {
-    const response = await fetch(`${API_BASE_URL}/delete/${uuid}`, {
+    const response = await fetch(`${API_BASE_URL}/delete/${id}`, {
       method: "DELETE",
       headers: getAuthHeaders(),
       credentials: "include",
@@ -216,39 +207,16 @@ export const getDiskUsage = async (): Promise<DiskUsage> => {
   return handleResponse<DiskUsage>(response);
 };
 
-// Image-specific stats
-export const getImageById = async (id: number): Promise<Image> => {
-  const response = await fetch(`${API_BASE_URL}/stats/${id}`, {
-    headers: getAuthHeaders(),
-    credentials: "include",
-  });
-  return handleResponse<Image>(response);
-};
-
-export const updateImagePrivacy = async (id: number, isPrivate: boolean, password?: string): Promise<Image> => {
+export const updateImagePrivacy = async (id: number, isPrivate: boolean): Promise<Image> => {
   return handleCSRFError(async () => {
     const response = await fetch(`${API_BASE_URL}/privacy/${id}`, {
       method: "POST",
       headers: getAuthHeaders(),
       credentials: "include",
-      body: JSON.stringify({ 
-        isPrivate,
-        password: isPrivate ? password : undefined 
-      }),
+      body: JSON.stringify({ isPrivate }),
     });
     return handleResponse<Image>(response);
   });
-};
-
-export const getImageViews = async (id: number): Promise<ImageView[]> => {
-  const response = await fetch(`${API_BASE_URL}/stats/${id}`, {
-    headers: {
-      ...getAuthHeaders(),
-    },
-  });
-  
-  const data = await handleResponse<{ image: Image, views: ImageView[] }>(response);
-  return data.views;
 };
 
 export const getImageStats = async (id: number): Promise<{ image: Image, views: ImageView[] }> => {

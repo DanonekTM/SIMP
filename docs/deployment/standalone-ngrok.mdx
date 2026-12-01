@@ -23,7 +23,7 @@ This guide will walk you through setting up S.I.M.P as a standalone application 
 
 1. Locate the `config.yaml` file in the extracted directory
 2. Configure the file according to your needs (refer to the [Configuration Guide](../configuration.mdx))
-3. Make sure to set the `server.host` to `localhost` or `127.0.0.1` and choose a port (default is `3000`)
+3. Choose a port with `app.port` (default is `3000`) and set `app.domain` to your Ngrok hostname so generated links (`full_link`) point to it
 
 ### 3. Set Up Ngrok
 
@@ -49,6 +49,13 @@ This guide will walk you through setting up S.I.M.P as a standalone application 
    ngrok http 3000
    ```
 3. Ngrok will provide you with a public URL (e.g., `https://random-string.ngrok.io`)
+4. Tell S.I.M.P to trust the local ngrok agent for the visitor IP, so rate limiting and view statistics see real visitors instead of `127.0.0.1`:
+   ```yaml
+   proxy:
+     trusted_proxies: ["loopback"]
+     client_ip_header: "X-Forwarded-For"
+   ```
+   See [Reverse Proxy & Cloudflare](./reverse-proxy.mdx).
 
 ## Important Notes
 

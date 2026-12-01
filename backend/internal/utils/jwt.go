@@ -3,7 +3,6 @@ package utils
 import (
 	"errors"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -19,14 +18,19 @@ const (
 type Claims struct {
 	Username  string    `json:"username"`
 	TokenType TokenType `json:"token_type"`
+	// Version must match users.token_version; logout bumps it to revoke every issued token.
+	Version int64 `json:"ver"`
 	jwt.RegisteredClaims
 }
 
-func GenerateTokenPair(username, secret string) (string, string, error) {
+// GenerateTokenPair issues a 15-minute access token and a 7-day refresh token.
+// (HMAC signing with a []byte key cannot fail, so there's no error to return.)
+func GenerateTokenPair(username string, version int64, secret string) (string, string) {
 	// Generate access token (15 minutes)
 	accessClaims := &Claims{
 		Username:  username,
 		TokenType: AccessToken,
+		Version:   version,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(15 * time.Minute)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
@@ -34,15 +38,13 @@ func GenerateTokenPair(username, secret string) (string, string, error) {
 	}
 
 	accessToken := jwt.NewWithClaims(jwt.SigningMethodHS256, accessClaims)
-	accessTokenString, err := accessToken.SignedString([]byte(secret))
-	if err != nil {
-		return "", "", err
-	}
+	accessTokenString, _ := accessToken.SignedString([]byte(secret))
 
 	// Generate refresh token (7 days)
 	refreshClaims := &Claims{
 		Username:  username,
 		TokenType: RefreshToken,
+		Version:   version,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(7 * 24 * time.Hour)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
@@ -50,12 +52,9 @@ func GenerateTokenPair(username, secret string) (string, string, error) {
 	}
 
 	refreshToken := jwt.NewWithClaims(jwt.SigningMethodHS256, refreshClaims)
-	refreshTokenString, err := refreshToken.SignedString([]byte(secret))
-	if err != nil {
-		return "", "", err
-	}
+	refreshTokenString, _ := refreshToken.SignedString([]byte(secret))
 
-	return accessTokenString, refreshTokenString, nil
+	return accessTokenString, refreshTokenString
 }
 
 func ValidateToken(tokenString, secret string) (*Claims, error) {
@@ -67,14 +66,9 @@ func ValidateToken(tokenString, secret string) (*Claims, error) {
 	})
 
 	if err != nil {
-		return nil, err
+		return nil, err // jwt v5 reports every invalid token (bad signature, expired, ...) here
 	}
-
-	if claims, ok := token.Claims.(*Claims); ok && token.Valid {
-		return claims, nil
-	}
-
-	return nil, errors.New("invalid token")
+	return token.Claims.(*Claims), nil
 }
 
 func SetTokenCookies(w http.ResponseWriter, accessToken, refreshToken string, secure bool) {
@@ -127,22 +121,4 @@ func GetTokenFromCookie(r *http.Request, cookieName string) string {
 		return ""
 	}
 	return cookie.Value
-}
-
-func IsAuthenticated(r *http.Request, secret string) bool {
-	// Get token from Authorization header
-	authHeader := r.Header.Get("Authorization")
-	if authHeader == "" {
-		return false
-	}
-
-	// Check if it's a Bearer token
-	parts := strings.Split(authHeader, " ")
-	if len(parts) != 2 || parts[0] != "Bearer" {
-		return false
-	}
-
-	// Validate token
-	_, err := ValidateToken(parts[1], secret)
-	return err == nil
 }

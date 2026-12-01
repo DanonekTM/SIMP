@@ -1,6 +1,6 @@
 interface FlagIconProps {
   countryCode: string;
-  countryName?: string;
+  countryName: string;
   className?: string;
 }
 
@@ -21,10 +21,10 @@ export const FlagIcon = ({
   };
 
   // Special case for unknown countries, show checkered flag
-  if (code === "unknown" || code === "" || !code) {
+  if (code === "unknown") {
     return (
       <div className={`inline-flex items-center ${className}`}>
-        <div className="flex-shrink-0 w-6 h-6 flex items-center justify-center mr-1">
+        <div className="shrink-0 w-6 h-6 flex items-center justify-center mr-1">
           <span className="text-lg" role="img" aria-label="Checkered flag">
             🏁
           </span>
@@ -36,13 +36,13 @@ export const FlagIcon = ({
 
   return (
     <div className={`inline-flex items-center ${className}`}>
-      <div className="flex-shrink-0 w-6 h-6 flex items-center justify-center mr-1">
+      <div className="shrink-0 w-6 h-6 flex items-center justify-center mr-1">
         <span className="text-lg" role="img" aria-label={`${countryCode} flag`}>
           {getCountryFlagEmoji(code)}
         </span>
       </div>
       <span className="text-sm">
-        {countryName || countryCode.toUpperCase()}
+        {countryName}
       </span>
     </div>
   );

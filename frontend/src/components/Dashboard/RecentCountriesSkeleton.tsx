@@ -1,4 +1,3 @@
-import React from "react";
 import {
   Card,
   CardContent,
@@ -16,13 +15,13 @@ const RecentCountriesSkeleton = () => {
         <CardDescription>Top countries by view count</CardDescription>
       </CardHeader>
       <CardContent className="p-3 sm:p-6">
-        <div className="w-full overflow-hidden">
+        <div className="h-72 w-full overflow-hidden">
           <div className="space-y-4 w-full">
-            {Array.from({ length: 7 }).map((_, i) => (
+            {Array.from({ length: 6 }).map((_, i) => (
               <div key={i} className="w-full">
                 <div className="flex items-center gap-2 w-full mb-2 pr-1">
-                  <div className="flex-shrink-0">
-                    <Skeleton className="h-5 w-5" />
+                  <div className="shrink-0">
+                    <Skeleton className="h-6 w-28" />
                   </div>
 
                   <div className="flex-1 min-w-0">
@@ -30,7 +29,7 @@ const RecentCountriesSkeleton = () => {
                       <div className="flex-1 relative min-w-[100px]">
                         <Skeleton className="h-2 w-full" />
                       </div>
-                      <div className="flex-shrink-0 flex gap-1">
+                      <div className="shrink-0 flex gap-1">
                         <Skeleton className="h-4 w-12" />
                         <Skeleton className="h-4 w-10" />
                       </div>

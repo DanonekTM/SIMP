@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"net/http"
 	"sharex/internal/utils"
@@ -45,7 +46,7 @@ func CSRFMiddleware(cfg interface{}) func(http.Handler) http.Handler {
 			}
 
 			// Compare tokens
-			if token != cookie.Value {
+			if subtle.ConstantTimeCompare([]byte(token), []byte(cookie.Value)) != 1 {
 				utils.SendForbidden(w, "Invalid CSRF token")
 				return
 			}

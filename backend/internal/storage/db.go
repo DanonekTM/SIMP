@@ -2,11 +2,13 @@ package storage
 
 import (
 	"database/sql"
+	"strings"
 	"time"
 
 	"sharex/internal/models"
 
 	_ "github.com/mattn/go-sqlite3"
+	"golang.org/x/crypto/bcrypt"
 )
 
 type DB struct {
@@ -14,19 +16,15 @@ type DB struct {
 }
 
 func NewDB(dbPath string) (*DB, error) {
-	db, err := sql.Open("sqlite3", dbPath)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := db.Ping(); err != nil {
-		return nil, err
-	}
-
+	// Busy timeout so concurrent writes wait instead of failing with "database is locked".
+	// Not WAL: Docker mounts simp.db as a single file, and WAL's -wal/-shm side files would
+	// then live inside the container and could lose recent writes when it is recreated.
+	// (sql.Open only validates the driver name, which is registered above, so it can't fail.)
+	db, _ := sql.Open("sqlite3", "file:"+dbPath+"?_busy_timeout=5000")
 	if err := initSchema(db); err != nil {
+		db.Close()
 		return nil, err
 	}
-
 	return &DB{db}, nil
 }
 
@@ -59,385 +57,266 @@ func initSchema(db *sql.DB) error {
 		viewed_at DATETIME NOT NULL,
 		FOREIGN KEY (image_id) REFERENCES images(id)
 	);
+
+	CREATE INDEX IF NOT EXISTS idx_image_views_image_id ON image_views(image_id);
+	CREATE INDEX IF NOT EXISTS idx_image_views_viewed_at ON image_views(viewed_at);
+	CREATE INDEX IF NOT EXISTS idx_images_uploaded_at ON images(uploaded_at);
 	`
-
-	_, err := db.Exec(schema)
-	return err
-}
-
-func (db *DB) CreateUser(username, password string) error {
-	query := `INSERT INTO users (username, password) VALUES (?, ?)`
-	_, err := db.Exec(query, username, password)
-	return err
-}
-
-func (db *DB) GetUser(username string) (*models.User, error) {
-	query := `SELECT id, username, password FROM users WHERE username = ?`
-	user := &models.User{}
-	err := db.QueryRow(query, username).Scan(&user.ID, &user.Username, &user.Password)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	return user, err
-}
-
-func (db *DB) CreateImage(image *models.Image) error {
-	query := `
-		INSERT INTO images (uuid, filename, extension, size, uploaded_at, is_private, private_key)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`
-	result, err := db.Exec(query,
-		image.UUID,
-		image.Filename,
-		image.Extension,
-		image.Size,
-		image.UploadedAt,
-		image.IsPrivate,
-		image.PrivateKey,
-	)
-	if err != nil {
+	if _, err := db.Exec(schema); err != nil {
 		return err
 	}
 
-	id, err := result.LastInsertId()
-	if err != nil {
+	// Migration for databases created before session revocation existed
+	_, err := db.Exec(`ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0`)
+	if err != nil && !strings.Contains(err.Error(), "duplicate column name") {
 		return err
 	}
-	image.ID = id
 	return nil
 }
 
-func (db *DB) GetImage(uuid string) (*models.Image, error) {
-	query := `
-		SELECT id, uuid, filename, extension, size, uploaded_at, is_private, private_key, views
-		FROM images WHERE uuid = ?
-	`
-	image := &models.Image{}
-	err := db.QueryRow(query, uuid).Scan(
-		&image.ID,
-		&image.UUID,
-		&image.Filename,
-		&image.Extension,
-		&image.Size,
-		&image.UploadedAt,
-		&image.IsPrivate,
-		&image.PrivateKey,
-		&image.Views,
-	)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	return image, err
-}
-
-func (db *DB) DeleteImage(uuid string) error {
-	query := `DELETE FROM images WHERE uuid = ?`
-	_, err := db.Exec(query, uuid)
-	return err
-}
-
-func (db *DB) AddImageView(imageID int64, ip, country, userAgent string) error {
-	query := `
-		INSERT INTO image_views (image_id, ip, country, user_agent, viewed_at)
-		VALUES (?, ?, ?, ?, ?)
-	`
-	_, err := db.Exec(query, imageID, ip, country, userAgent, time.Now())
-	if err != nil {
-		return err
-	}
-
-	// Update view count
-	query = `UPDATE images SET views = views + 1 WHERE id = ?`
-	_, err = db.Exec(query, imageID)
-	return err
-}
-
-func (db *DB) GetImageViews(imageID int64) ([]models.ImageView, error) {
-	query := `
-		SELECT id, image_id, ip, country, user_agent, viewed_at
-		FROM image_views
-		WHERE image_id = ?
-		ORDER BY viewed_at DESC
-	`
-	rows, err := db.Query(query, imageID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var views []models.ImageView
-	for rows.Next() {
-		var view models.ImageView
-		err := rows.Scan(
-			&view.ID,
-			&view.ImageID,
-			&view.IP,
-			&view.Country,
-			&view.UserAgent,
-			&view.ViewedAt,
-		)
-		if err != nil {
-			return nil, err
-		}
-		views = append(views, view)
-	}
-	return views, rows.Err()
-}
-
-func (db *DB) ListImages(imageType, dateFrom, dateTo string) ([]models.Image, error) {
-	query := `
-		SELECT id, uuid, filename, extension, size, uploaded_at, is_private, private_key, views
-		FROM images
-		WHERE 1=1
-	`
-	args := []interface{}{}
-
-	if imageType != "" && imageType != "all" {
-		if imageType == "image" {
-			// For "image" type, include all image extensions except gif
-			query += " AND extension != 'gif'"
-		} else {
-			// For specific types like "gif", match the extension
-			query += " AND extension = ?"
-			args = append(args, imageType)
-		}
-	}
-
-	if dateFrom != "" {
-		query += " AND uploaded_at >= ?"
-		args = append(args, dateFrom)
-	}
-
-	if dateTo != "" {
-		query += " AND uploaded_at <= ?"
-		// Add one day to include the entire end date
-		endDate, err := time.Parse("2006-01-02", dateTo)
-		if err == nil {
-			endDate = endDate.AddDate(0, 0, 1)
-			args = append(args, endDate.Format("2006-01-02"))
-		} else {
-			args = append(args, dateTo)
-		}
-	}
-
-	query += " ORDER BY uploaded_at DESC"
-
+// queryAll runs a query and scans every row with scan. Returns an empty (non-nil) slice
+// when there are no rows, so JSON responses are [] rather than null.
+func queryAll[T any](db *DB, scan func(*sql.Rows, *T) error, query string, args ...any) ([]T, error) {
 	rows, err := db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var images []models.Image
+	out := []T{}
 	for rows.Next() {
-		var image models.Image
-		err := rows.Scan(
-			&image.ID,
-			&image.UUID,
-			&image.Filename,
-			&image.Extension,
-			&image.Size,
-			&image.UploadedAt,
-			&image.IsPrivate,
-			&image.PrivateKey,
-			&image.Views,
-		)
-		if err != nil {
+		var v T
+		if err := scan(rows, &v); err != nil {
 			return nil, err
 		}
-		images = append(images, image)
+		out = append(out, v)
 	}
-	return images, rows.Err()
+	return out, rows.Err()
 }
 
-func (db *DB) UpdateImage(image *models.Image) error {
-	query := `
-		UPDATE images
-		SET is_private = ?, private_key = ?
-		WHERE uuid = ?
-	`
-	_, err := db.Exec(query, image.IsPrivate, image.PrivateKey, image.UUID)
+// CreateUser stores the user with a bcrypt hash. Fails for passwords over 72 bytes (bcrypt's limit).
+func (db *DB) CreateUser(username, password string) error {
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(`INSERT INTO users (username, password) VALUES (?, ?)`, username, string(hash))
 	return err
 }
 
-func (db *DB) GetImageByID(id int64) (*models.Image, error) {
-	query := `
-		SELECT id, uuid, filename, extension, size, uploaded_at, is_private, private_key, views
-		FROM images WHERE id = ?
-	`
+// EnsureUser creates the user unless it already exists. created reports whether it did.
+func (db *DB) EnsureUser(username, password string) (created bool, err error) {
+	user, err := db.GetUser(username)
+	if err != nil || user != nil {
+		return false, err
+	}
+	return true, db.CreateUser(username, password)
+}
+
+// CheckPassword compares in constant time. Plaintext passwords stored by older
+// versions are accepted once and upgraded to bcrypt in place.
+func (db *DB) CheckPassword(user *models.User, password string) bool {
+	if !strings.HasPrefix(user.Password, "$2") {
+		if user.Password != password {
+			return false
+		}
+		if hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost); err == nil {
+			db.Exec(`UPDATE users SET password = ? WHERE id = ?`, string(hash), user.ID)
+		}
+		return true
+	}
+	return bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)) == nil
+}
+
+func (db *DB) GetUser(username string) (*models.User, error) {
+	query := `SELECT id, username, password, token_version FROM users WHERE username = ?`
+	user := &models.User{}
+	err := db.QueryRow(query, username).Scan(&user.ID, &user.Username, &user.Password, &user.TokenVersion)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return user, err
+}
+
+// RevokeSessions invalidates every JWT issued to the user so far (used by logout).
+func (db *DB) RevokeSessions(username string) error {
+	_, err := db.Exec(`UPDATE users SET token_version = token_version + 1 WHERE username = ?`, username)
+	return err
+}
+
+// ExpireViewerIPs blanks the IP of views older than cutoff, keeping the counts and countries.
+func (db *DB) ExpireViewerIPs(cutoff time.Time) (int64, error) {
+	res, err := db.Exec(`UPDATE image_views SET ip = '' WHERE viewed_at < ? AND ip != ''`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (db *DB) CreateImage(image *models.Image) error {
+	result, err := db.Exec(`
+		INSERT INTO images (uuid, filename, extension, size, uploaded_at, is_private, private_key)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, image.UUID, image.Filename, image.Extension, image.Size, image.UploadedAt, image.IsPrivate, image.PrivateKey)
+	if err != nil {
+		return err
+	}
+	image.ID, _ = result.LastInsertId() // SQLite always has a rowid after a successful INSERT
+	return nil
+}
+
+const imageColumns = `id, uuid, filename, extension, size, uploaded_at, is_private, private_key, views`
+
+func scanImage(row interface{ Scan(...any) error }, image *models.Image) error {
+	return row.Scan(&image.ID, &image.UUID, &image.Filename, &image.Extension, &image.Size,
+		&image.UploadedAt, &image.IsPrivate, &image.PrivateKey, &image.Views)
+}
+
+func (db *DB) getImageWhere(where string, arg any) (*models.Image, error) {
 	image := &models.Image{}
-	err := db.QueryRow(query, id).Scan(
-		&image.ID,
-		&image.UUID,
-		&image.Filename,
-		&image.Extension,
-		&image.Size,
-		&image.UploadedAt,
-		&image.IsPrivate,
-		&image.PrivateKey,
-		&image.Views,
-	)
+	err := scanImage(db.QueryRow(`SELECT `+imageColumns+` FROM images WHERE `+where, arg), image)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	return image, err
 }
 
-func (db *DB) DeleteImageByID(id int64) error {
-	// First delete all views
-	query := `DELETE FROM image_views WHERE image_id = ?`
-	_, err := db.Exec(query, id)
-	if err != nil {
-		return err
-	}
+func (db *DB) GetImage(uuid string) (*models.Image, error) { return db.getImageWhere("uuid = ?", uuid) }
 
-	// Then delete the image
-	query = `DELETE FROM images WHERE id = ?`
-	_, err = db.Exec(query, id)
+func (db *DB) GetImageByID(id int64) (*models.Image, error) { return db.getImageWhere("id = ?", id) }
+
+// AddImageView records a view and bumps the image's counter (one Exec, so one round trip).
+func (db *DB) AddImageView(imageID int64, ip, country, userAgent string) error {
+	_, err := db.Exec(`
+		INSERT INTO image_views (image_id, ip, country, user_agent, viewed_at) VALUES (?, ?, ?, ?, ?);
+		UPDATE images SET views = views + 1 WHERE id = ?;
+	`, imageID, ip, country, userAgent, time.Now(), imageID)
 	return err
 }
 
-func (db *DB) GetViewsForDate(date string) (int64, error) {
-	query := `
-		SELECT COUNT(*) 
-		FROM image_views 
-		WHERE DATE(viewed_at) = ?
-	`
-	var count int64
-	err := db.QueryRow(query, date).Scan(&count)
-	return count, err
-}
-
-func (db *DB) GetCountryViews() ([]models.CountryViews, error) {
-	query := `
-		SELECT 
-			country,
-			COUNT(*) as views
+func (db *DB) GetImageViews(imageID int64) ([]models.ImageView, error) {
+	return queryAll(db, func(rows *sql.Rows, v *models.ImageView) error {
+		return rows.Scan(&v.ID, &v.ImageID, &v.IP, &v.Country, &v.UserAgent, &v.ViewedAt)
+	}, `
+		SELECT id, image_id, ip, country, user_agent, viewed_at
 		FROM image_views
-		WHERE country IS NOT NULL
-		GROUP BY country
-		ORDER BY views DESC
-		LIMIT 10
-	`
-	rows, err := db.Query(query)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var countryViews []models.CountryViews
-	var totalViews int64
-
-	// First pass: collect all views
-	for rows.Next() {
-		var country string
-		var views int64
-		if err := rows.Scan(&country, &views); err != nil {
-			return nil, err
-		}
-		totalViews += views
-		countryViews = append(countryViews, models.CountryViews{
-			Country: country,
-			Views:   views,
-		})
-	}
-
-	// Second pass: calculate percentages
-	for i := range countryViews {
-		countryViews[i].Percentage = float64(countryViews[i].Views) / float64(totalViews) * 100
-	}
-
-	return countryViews, rows.Err()
-}
-
-func (db *DB) GetAllRecentViews() ([]models.RecentView, error) {
-	query := `
-		SELECT iv.id, iv.image_id, i.uuid, iv.ip, iv.country, iv.user_agent, iv.viewed_at
-		FROM image_views iv
-		JOIN images i ON iv.image_id = i.id
+		WHERE image_id = ?
 		ORDER BY viewed_at DESC
-		LIMIT 10
-	`
-
-	rows, err := db.Query(query)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var views []models.RecentView
-	for rows.Next() {
-		var view models.RecentView
-		err := rows.Scan(
-			&view.ID,
-			&view.ImageID,
-			&view.ImageUUID,
-			&view.IP,
-			&view.Country,
-			&view.UserAgent,
-			&view.ViewedAt,
-		)
-		if err != nil {
-			return nil, err
-		}
-		views = append(views, view)
-	}
-
-	return views, rows.Err()
+	`, imageID)
 }
 
-func (db *DB) GetTotalRecentViewsCount() (int64, error) {
-	var count int64
-	err := db.QueryRow("SELECT COUNT(*) FROM image_views").Scan(&count)
-	return count, err
-}
-
-// GetDashboardStats returns the total number of images, private images, and total views
-func (db *DB) GetDashboardStats() (int64, int64, int64, error) {
-	var totalImages, privateImages, totalViews int64
-
-	// Get total images
-	err := db.QueryRow("SELECT COUNT(*) FROM images").Scan(&totalImages)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-
-	// Get private images
-	err = db.QueryRow("SELECT COUNT(*) FROM images WHERE is_private = 1").Scan(&privateImages)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-
-	// Get total views with COALESCE to handle NULL
-	err = db.QueryRow("SELECT COALESCE(SUM(views), 0) FROM images").Scan(&totalViews)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-
-	return totalImages, privateImages, totalViews, nil
-}
-
-// GetTotalImagesCount returns the total number of images matching the filters
-func (db *DB) GetTotalImagesCount(imageType, dateFrom, dateTo string) (int64, error) {
-	query := "SELECT COUNT(*) FROM images WHERE 1=1"
-	args := []interface{}{}
-
-	if imageType != "" && imageType != "all" {
-		query += " AND extension = ?"
-		args = append(args, imageType)
-	}
+// ListImages returns uploads newest first, optionally limited to an upload date range
+// (dateTo inclusive). Filtering by type happens in the handler via the filetypes registry.
+func (db *DB) ListImages(dateFrom, dateTo string) ([]models.Image, error) {
+	query := `SELECT ` + imageColumns + ` FROM images WHERE 1=1`
+	args := []any{}
 
 	if dateFrom != "" {
 		query += " AND uploaded_at >= ?"
 		args = append(args, dateFrom)
 	}
-
 	if dateTo != "" {
-		query += " AND uploaded_at <= ?"
+		// stored timestamps include the time, so compare against the start of the next day
+		query += " AND uploaded_at < ?"
+		if end, err := time.Parse("2006-01-02", dateTo); err == nil {
+			dateTo = end.AddDate(0, 0, 1).Format("2006-01-02")
+		}
 		args = append(args, dateTo)
 	}
+	query += " ORDER BY uploaded_at DESC"
 
-	var count int64
-	err := db.QueryRow(query, args...).Scan(&count)
-	return count, err
+	return queryAll(db, func(rows *sql.Rows, image *models.Image) error {
+		return scanImage(rows, image)
+	}, query, args...)
+}
+
+func (db *DB) UpdateImage(image *models.Image) error {
+	_, err := db.Exec(`UPDATE images SET is_private = ?, private_key = ? WHERE uuid = ?`,
+		image.IsPrivate, image.PrivateKey, image.UUID)
+	return err
+}
+
+// DeleteImageByID removes the image and its views (one Exec).
+func (db *DB) DeleteImageByID(id int64) error {
+	_, err := db.Exec(`
+		DELETE FROM image_views WHERE image_id = ?;
+		DELETE FROM images WHERE id = ?;
+	`, id, id)
+	return err
+}
+
+// GetViewsSince returns view counts per day (YYYY-MM-DD) since the given date, in one query.
+func (db *DB) GetViewsSince(date string) (map[string]int64, error) {
+	type day struct {
+		date  sql.NullString
+		views int64
+	}
+	days, err := queryAll(db, func(rows *sql.Rows, d *day) error {
+		return rows.Scan(&d.date, &d.views)
+	}, `
+		SELECT DATE(viewed_at) AS d, COUNT(*)
+		FROM image_views
+		WHERE viewed_at >= ?
+		GROUP BY d
+	`, date)
+	if err != nil {
+		return nil, err
+	}
+	counts := make(map[string]int64, len(days))
+	for _, d := range days {
+		counts[d.date.String] = d.views
+	}
+	return counts, nil
+}
+
+// GetStorageUsed returns the total size of all stored images in bytes.
+func (db *DB) GetStorageUsed() (int64, error) {
+	var total int64
+	err := db.QueryRow("SELECT COALESCE(SUM(size), 0) FROM images").Scan(&total)
+	return total, err
+}
+
+// GetCountryViews returns the 10 countries with the most views and their share of those views.
+func (db *DB) GetCountryViews() ([]models.CountryViews, error) {
+	countries, err := queryAll(db, func(rows *sql.Rows, c *models.CountryViews) error {
+		return rows.Scan(&c.Country, &c.Views)
+	}, `
+		SELECT country, COUNT(*) AS views
+		FROM image_views
+		WHERE country IS NOT NULL
+		GROUP BY country
+		ORDER BY views DESC
+		LIMIT 10
+	`)
+	if err != nil {
+		return nil, err
+	}
+	var total int64
+	for _, c := range countries {
+		total += c.Views
+	}
+	for i := range countries {
+		countries[i].Percentage = float64(countries[i].Views) / float64(total) * 100
+	}
+	return countries, nil
+}
+
+func (db *DB) GetAllRecentViews() ([]models.RecentView, error) {
+	return queryAll(db, func(rows *sql.Rows, v *models.RecentView) error {
+		return rows.Scan(&v.ID, &v.ImageID, &v.ImageUUID, &v.IP, &v.Country, &v.UserAgent, &v.ViewedAt)
+	}, `
+		SELECT iv.id, iv.image_id, i.uuid, iv.ip, iv.country, iv.user_agent, iv.viewed_at
+		FROM image_views iv
+		JOIN images i ON iv.image_id = i.id
+		ORDER BY viewed_at DESC
+		LIMIT 10
+	`)
+}
+
+// GetDashboardStats returns the number of images, private images, and total views (one query).
+func (db *DB) GetDashboardStats() (total, private, views int64, err error) {
+	err = db.QueryRow(`
+		SELECT COUNT(*), COALESCE(SUM(is_private), 0), COALESCE(SUM(views), 0) FROM images
+	`).Scan(&total, &private, &views)
+	return total, private, views, err
 }

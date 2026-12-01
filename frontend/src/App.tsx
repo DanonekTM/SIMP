@@ -8,9 +8,8 @@ import {
   Route,
   Navigate,
   useLocation,
+  useParams,
 } from "react-router-dom";
-import { Toaster as Sonner } from "@/components/ui/sonner";
-import { TooltipProvider } from "@/components/ui/tooltip";
 import { getPageTitle } from "@/lib/seo";
 import { useEffect, lazy, Suspense } from "react";
 import { useAuth } from "@/context/AuthContext";
@@ -65,6 +64,12 @@ const PublicRoute = ({ children }: { children: React.ReactNode }) => {
   return <>{children}</>;
 };
 
+// Navigate doesn't interpolate ":id", so /images/5 used to land on the literal /dashboard/images/:id
+const ImageRedirect = () => {
+  const { id } = useParams();
+  return <Navigate to={`/dashboard/images/${id}`} replace />;
+};
+
 // Create a wrapper component to handle the base path
 const AppRoutes = () => {
   const location = useLocation();
@@ -79,10 +84,12 @@ const AppRoutes = () => {
       document.title = getPageTitle("Dashboard");
     } else if (path === "/dashboard/images") {
       document.title = getPageTitle("Images");
+    } else if (path === "/dashboard/files") {
+      document.title = getPageTitle("Files");
     } else if (path.startsWith("/dashboard/images/")) {
       document.title = getPageTitle("Image Details");
     } else {
-      document.title = getPageTitle("Error");
+      document.title = getPageTitle("Page Not Found");
     }
   }, [location.pathname, isAuthenticated]);
 
@@ -110,6 +117,7 @@ const AppRoutes = () => {
         >
           <Route index element={<Dashboard />} />
           <Route path="images" element={<Images />} />
+          <Route path="files" element={<Images scope="file" />} />
           <Route path="images/:id" element={<ImageDetails />} />
         </Route>
 
@@ -126,7 +134,7 @@ const AppRoutes = () => {
           path="/images/:id"
           element={
             <ProtectedRoute>
-              <Navigate to="/dashboard/images/:id" replace />
+              <ImageRedirect />
             </ProtectedRoute>
           }
         />
@@ -142,13 +150,10 @@ const App = () => (
   <QueryClientProvider client={queryClient}>
     <BrowserRouter basename="/admin">
       <ThemeProvider>
-        <TooltipProvider>
-          <AuthProvider>
-            <AppRoutes />
-            <Toaster />
-            <Sonner />
-          </AuthProvider>
-        </TooltipProvider>
+        <AuthProvider>
+          <AppRoutes />
+          <Toaster />
+        </AuthProvider>
       </ThemeProvider>
     </BrowserRouter>
   </QueryClientProvider>

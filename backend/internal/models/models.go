@@ -8,6 +8,8 @@ type User struct {
 	ID       int64  `json:"id"`
 	Username string `json:"username"`
 	Password string `json:"-"` // Password is not exposed in JSON
+	// TokenVersion is embedded in every JWT; bumping it (logout) revokes all existing sessions.
+	TokenVersion int64 `json:"-"`
 }
 
 type Image struct {
@@ -51,20 +53,6 @@ type LoginResponse struct {
 	Username string `json:"username"`
 }
 
-type UploadResponse struct {
-	UUID       string `json:"uuid"`
-	Filename   string `json:"filename"`
-	Extension  string `json:"extension"`
-	Size       int64  `json:"size"`
-	IsPrivate  bool   `json:"is_private"`
-	PrivateKey string `json:"private_key,omitempty"`
-	URL        string `json:"url"`
-}
-
-type ErrorResponse struct {
-	Error string `json:"error"`
-}
-
 type DiskUsage struct {
 	Used       float64 `json:"used"`
 	Total      float64 `json:"total"`
@@ -78,7 +66,6 @@ type ViewsData struct {
 
 type CountryViews struct {
 	Country    string  `json:"country"`
-	Code       string  `json:"code"`
 	Views      int64   `json:"views"`
 	Percentage float64 `json:"percentage"`
 }

@@ -46,10 +46,6 @@ export interface ImageView {
   country_code: string;
   user_agent: string;
   viewed_at: string;
-  
-  imageId?: number;
-  userAgent?: string;
-  viewedAt?: string;
 }
 
 export interface Visitor {
@@ -74,8 +70,8 @@ export interface Image {
   views: number;
   url: string;
   full_link?: string;
-  is_private?: boolean;
-  private_key?: string;
+  /** image/video display inline; file is download-only (see backend/internal/filetypes) */
+  kind?: "image" | "video" | "file";
 }
 
 export interface UploadResponse {
@@ -105,10 +101,6 @@ export interface StatsCardProps {
   title: string;
   value: string | number;
   icon: React.ReactNode;
-  change?: {
-    value: number;
-    isPositive: boolean;
-  };
   helperText?: string;
 }
 
@@ -148,6 +140,7 @@ export interface DashboardStats {
 export interface Config {
   enable_ip_tracking: boolean;
   max_file_size: string;
+  allowed_extensions: string[];
 }
 
 export interface RefreshTokenResponse {

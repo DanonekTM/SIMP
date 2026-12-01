@@ -1,7 +1,5 @@
-
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+@config "../tailwind.config.ts";
 
 @layer base {
   :root {
@@ -70,6 +68,11 @@
 @layer base {
   * {
     @apply border-border;
+  }
+  /* Tailwind 4 dropped cursor:pointer on buttons; keep the v3 behaviour */
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
   }
   body {
     @apply bg-background text-foreground;

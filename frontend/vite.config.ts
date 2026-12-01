@@ -1,9 +1,10 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react-swc";
+import tailwindcss from "@tailwindcss/vite";
 import path from "path";
-import { componentTagger } from "lovable-tagger";
+import istanbul from "vite-plugin-istanbul";
 
-// https://vitejs.dev/config/
+// https://vite.dev/config/
 export default defineConfig(({ mode }) => ({
   server: {
     host: "::",
@@ -11,104 +12,29 @@ export default defineConfig(({ mode }) => ({
   },
   plugins: [
     react(),
-    mode === 'development' &&
-    componentTagger(),
+    tailwindcss(),
+    // Only for `npm run test:e2e`: instruments src/ so Playwright can collect window.__coverage__
+    process.env.VITE_COVERAGE === "true" &&
+      istanbul({
+        include: "src/*",
+        extension: [".ts", ".tsx"],
+        forceBuildInstrument: true,
+        requireEnv: false,
+      }),
   ].filter(Boolean),
-  base: '/admin/',
+  base: "/admin/",
+  // Shown in the footer; the release workflows / Dockerfile set VITE_APP_VERSION
+  define: {
+    "import.meta.env.VITE_APP_VERSION": JSON.stringify(process.env.VITE_APP_VERSION || "dev"),
+  },
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
     },
   },
   build: {
-    assetsDir: 'assets',
-    // Ensure build compatibility
-    target: 'esnext',
-    // Generate sourcemaps for easier debugging
-    sourcemap: mode === 'development',
-    // Enable minification with esbuild (default and doesn't require additional dependencies)
-    minify: 'esbuild',
-    // Configure esbuild options
-    esbuildOptions: {
-      // Remove console.log and debugger in production
-      drop: mode === 'production' ? ['console', 'debugger'] : [],
-    },
-    // Improve CSS processing
-    cssMinify: true,
-    // Keep large chunks but optimize aggressively
-    chunkSizeWarningLimit: 1000,
-    rollupOptions: {
-      output: {
-        assetFileNames: 'assets/[name].[hash][extname]',
-        chunkFileNames: 'assets/[name].[hash].js',
-        entryFileNames: 'assets/[name].[hash].js',
-        // Enhanced chunking strategy
-        manualChunks: {
-          // Core framework chunks
-          'framework': [
-            'react', 
-            'react-dom', 
-            'react/jsx-runtime'
-          ],
-          // Routing-related chunks
-          'routing': [
-            'react-router-dom',
-            '@remix-run/router'
-          ],
-          // UI framework chunks (stable libraries)
-          'ui-framework': [
-            'clsx',
-            'class-variance-authority',
-            'tailwind-merge'
-          ],
-          // Radix UI components (commonly used UI primitives)
-          'radix': [
-            '@radix-ui/react-dialog',
-            '@radix-ui/react-dropdown-menu',
-            '@radix-ui/react-label',
-            '@radix-ui/react-slot',
-            '@radix-ui/react-toast',
-            '@radix-ui/react-tooltip'
-          ],
-          // Form handling
-          'forms': [
-            'react-hook-form',
-            '@hookform/resolvers',
-            'zod'
-          ],
-          // Icons
-          'icons': [
-            'lucide-react'
-          ],
-          // Data fetching
-          'data': [
-            '@tanstack/react-query'
-          ],
-          // Date handling
-          'dates': [
-            'date-fns',
-            'react-day-picker'
-          ],
-          // Notifications
-          'notifications': [
-            'sonner'
-          ],
-          // Charts/visualizations
-          'charts': [
-            'recharts'
-          ]
-        }
-      },
-    },
-  },
-  // Enable dynamic imports and code splitting across modules
-  optimizeDeps: {
-    // Force include problematic dependencies
-    include: [
-      'react', 
-      'react-dom', 
-      'react-router-dom'
-    ]
+    target: "esnext",
+    sourcemap: mode === "development" || process.env.VITE_COVERAGE === "true",
   },
   preview: {
     port: 8080,

@@ -44,7 +44,7 @@ const ViewsChart = ({ data: viewsData, isLoading }: ViewsChartProps) => {
             Daily view count for the last 30 days
           </CardDescription>
         </CardHeader>
-        <CardContent className="flex-grow px-1">
+        <CardContent className="grow px-1">
           <div className="h-full w-full relative">
             {/* Chart skeleton */}
             <div className="absolute inset-0 flex flex-col">
@@ -97,7 +97,7 @@ const ViewsChart = ({ data: viewsData, isLoading }: ViewsChartProps) => {
         <CardTitle>Views Over Time</CardTitle>
         <CardDescription>Daily view count for the last 30 days</CardDescription>
       </CardHeader>
-      <CardContent className="flex-grow px-1 overflow-hidden">
+      <CardContent className="grow px-1 overflow-hidden">
         {viewsData.length === 0 ? (
           <div className="h-full w-full flex items-center justify-center">
             <p className="text-muted-foreground">No view data available</p>
@@ -145,7 +145,7 @@ const ViewsChart = ({ data: viewsData, isLoading }: ViewsChartProps) => {
                 />
                 <ChartTooltip
                   cursor={false}
-                  content={<ChartTooltipContent indicator="line" />}
+                  content={<ChartTooltipContent />}
                 />
                 <Line
                   dataKey="views"
