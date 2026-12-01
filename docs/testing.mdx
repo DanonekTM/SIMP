@@ -1,0 +1,48 @@
+---
+title: Testing
+description: Run the backend and frontend test suites and check coverage.
+icon: FlaskConical
+---
+
+Both suites run in CI (`.github/workflows/ci.yml`) on every push to `main` and every pull request. The release workflows run them first and publish nothing if they fail.
+
+## Backend (Go)
+
+```bash
+cd backend
+go test -race -coverpkg="$(go list ./... | grep -v /testutil | paste -sd, -)" -coverprofile=coverage.out ./...
+go tool cover -func=coverage.out | tail -1
+```
+
+- `-coverpkg` counts code exercised from other packages; `internal/testutil` (test helpers) is left out. The full-stack tests in `internal/server` drive every handler through the real router and middleware chain.
+- `internal/testutil` builds a real config, logger and SQLite database in a temp directory.
+- Rate limiting is tested against an in-memory Redis ([miniredis](https://github.com/alicebob/miniredis)), so no Redis server is needed.
+- Requires a C compiler, because the SQLite driver uses cgo.
+- Failure paths are tested by injecting real failures: read-only directories, SQLite triggers that make a write fail, files closed behind the logger's back. These tests skip themselves when run as root, since root ignores file permissions.
+
+## Frontend (Playwright)
+
+```bash
+cd frontend
+npm ci
+npx playwright install chromium   # first time only
+npm run test:e2e
+```
+
+`test:e2e` does three things:
+
+1. `npm run build:coverage` builds the app with [vite-plugin-istanbul](https://github.com/iFaxity/vite-plugin-istanbul) instrumentation (`VITE_COVERAGE=true`).
+2. `playwright test` runs two projects:
+   - **ui**: every page, dialog, filter and button against an in-memory mock of the API (`e2e/mock-api.ts`, with the same response shapes as the Go handlers). Served by `vite preview` on port 4173.
+   - **integration**: one end-to-end flow (upload with the upload key → login → make private → private link works and the plain link doesn't → delete → logout) against the real Go server. A second flow covers the file types (PSD download under `/file/`, sandboxed SVG, MP4 as video, a renamed HTML file rejected). `e2e/start-backend.sh` builds the server into a throwaway directory on port 3997 and deletes it when Playwright stops the server. This project runs on one worker, because logout revokes every session of the shared test user.
+3. `npm run coverage` merges the coverage that `e2e/fixtures.ts` collected from every page, prints a summary, and writes `coverage/index.html`. It fails if coverage drops below the thresholds in `.nycrc.json`, and `e2e/check-all-files-covered.mjs` fails if any source file was never loaded, so an untested lazy route can't silently drop out of the report.
+
+Useful while writing tests:
+
+```bash
+npx playwright test --project=ui --ui      # interactive runner
+npx playwright test e2e/images.spec.ts     # one file
+npx playwright show-trace test-results/<test>/trace.zip   # trace for a failure
+```
+
+Run `npm run build:coverage` before `npx playwright test` whenever the source changes, because the tests run against the built bundle.

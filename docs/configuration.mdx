@@ -29,19 +29,19 @@ app:
   upload_key: "your-upload-key-here"
   ipinfo_token: ""
   enable_ip_tracking: true
+  ip_retention_days: 90
+proxy:
+  trusted_proxies: ["cloudflare"]
+  client_ip_header: "CF-Connecting-IP"
 user:
   username: "changeme@example.com"
   password: "admin"
 database:
-  file: "sharex.db"
+  file: "simp.db"
 storage:
   base_path: "./storage"
   max_storage: "10MB"
-  allowed_extensions:
-    - "jpg"
-    - "jpeg"
-    - "png"
-    - "gif"
+  allowed_extensions: [jpg, jpeg, png, gif, webp, bmp, svg, mp4, webm, tiff, tif, mpeg, mpg, psd, xcf]
 logging:
   enabled: true
   log_dir: "./logs"
@@ -106,25 +106,26 @@ rate_limit:
 | environment        | string  | `development`           | `development` or `production`. Controls logging and error output.                    |
 | port               | number  | `3000`                  | Port the backend listens on.                                                         |
 | domain             | string  | `localhost:3000`        | Used for generating full URLs in API responses.                                      |
-| jwt_secret         | string  | `your-secret-key-here`  | Secret for signing JWT tokens. **Change in production!**                             |
+| jwt_secret         | string  | `your-secret-key-here`  | Secret for signing JWT tokens. Use 32+ random characters. **Required in production** (see below). |
 | max_file_size      | string  | `1MB`                   | Maximum upload size per file (e.g., `1B`, `1KB`, `1MB`, `1GB`, `1TB`).               |
 | uuid_format        | string  | `^[A-Za-z0-9]{10}$`     | Regex for allowed image UUIDs.                                                       |
-| upload_key         | string  | `your-upload-key-here`  | Key required for uploading images. **Change in production!**                         |
+| upload_key         | string  | `your-upload-key-here`  | Key required for uploading images. An empty key disables uploads. **Required in production** (see below). |
 | ipinfo_token       | string  | `api_token_from_ipinfo` | IP Info token, get [here](https://ipinfo.io/dashboard/token) used for IP Geolocation |
 | enable_ip_tracking | boolean | `true`                  | Enables/disables IP analytics.                                                       |
+| ip_retention_days  | number  | `90`                    | Blank viewer IPs older than this many days. View counts and countries are kept. `0` (or omitted) keeps them forever. |
 
 ### `user`
 
 | Key      | Type   | Example                | Description                               |
 | -------- | ------ | ---------------------- | ----------------------------------------- |
 | username | string | `changeme@example.com` | Admin username for login.                 |
-| password | string | `admin`                | Admin password. **Change in production!** |
+| password | string | `admin`                | Admin password, used only when the user is first created (stored as a bcrypt hash). **Required in production** (see below). |
 
 ### `database`
 
 | Key  | Type   | Example     | Description                   |
 | ---- | ------ | ----------- | ----------------------------- |
-| file | string | `sharex.db` | Path to SQLite database file. |
+| file | string | `simp.db` | Path to SQLite database file. |
 
 ### `storage`
 
@@ -132,7 +133,7 @@ rate_limit:
 | ------------------ | -------- | ----------------- | ----------------------------------------------------------------------------------- |
 | base_path          | string   | `./storage`       | Directory for storing uploaded images.                                              |
 | max_storage        | string   | `10MB`            | Maximum total storage allowed (e.g., (e.g., `10B`, `10KB`, `10MB`, `10GB`, `10TB`). |
-| allowed_extensions | string[] | `[jpg, png, ...]` | List of allowed file extensions for uploads.                                        |
+| allowed_extensions | string[] | `[jpg, png, mp4, psd, ...]` | Extensions that may be uploaded (case-insensitive, leading dot optional). Built-in types are checked against their content; **any other extension is a custom type**, accepted without a check and only served as a download under `/file/`. Omit the key to get the default list above. See [Upload types](/docs/api/images#upload-types). |
 
 ### `logging`
 
@@ -162,4 +163,22 @@ rate_limit:
 | enabled      | boolean | `true`                          | Enable/disable rate limiting.                             |
 | redis_url    | string  | `redis://localhost:6379`        | Redis connection string for rate limiting.                |
 | default_rate | object  | `{ requests: 100, period: 60 }` | Default rate limit (requests per period in seconds).      |
-| routes       | object  | `{ "/api/login": ... }`         | Per-route overrides (e.g., `/api/proxy/`, `/api/upload`). |
+| routes       | object  | `{ "/api/login": ... }`         | Per-route overrides, matched by path **prefix** (longest wins), so `/api/delete` also limits `/api/delete/123`. |
+
+Limits are counted per client IP, as resolved by the [`proxy`](#proxy) settings, so clients can't dodge them with a forged header.
+
+- **`/api/login` is always limited**, even with `enabled: false`: in memory, using the `/api/login` route above, or 10 per minute if that route isn't configured.
+- If Redis becomes unreachable at runtime, counting falls back to memory instead of letting everything through.
+
+### `proxy`
+
+| Key              | Type     | Example              | Description |
+| ---------------- | -------- | -------------------- | ----------- |
+| trusted_proxies  | string[] | `["cloudflare"]`     | Proxies allowed to report the client IP: IPs, CIDRs, or the presets `cloudflare`, `loopback`, `private`. `[]` trusts nobody. |
+| client_ip_header | string   | `CF-Connecting-IP`   | Header the trusted proxy puts the client IP in (`X-Forwarded-For` is parsed as a list). |
+
+If the section is missing, Cloudflare is assumed. See [Reverse Proxy & Cloudflare](/docs/deployment/reverse-proxy) for nginx, Caddy, Traefik, ngrok and Cloudflare Tunnel setups, and what to watch out for.
+
+### Production secrets check
+
+With `environment: production`, the server **refuses to start** if `app.jwt_secret` is shorter than 32 characters or still `your-secret-key-here`, if `app.upload_key` is empty or `your-upload-key`, or if `user.password` is empty or `password`. In development it only logs a warning. Generate a secret with, for example, `openssl rand -base64 48`.

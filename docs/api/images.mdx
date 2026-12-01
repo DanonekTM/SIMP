@@ -4,23 +4,38 @@ description: Endpoints for uploading, deleting, listing, and accessing images.
 icon: Image
 ---
 
-These endpoints allow you to upload, delete, list, and access images.
+These endpoints allow you to upload, delete, list, and access images, videos and files.
+
+## Upload types
+
+Every upload has a **kind**, decided by its extension:
+
+| Kind | Extensions (built in) | Served |
+| --- | --- | --- |
+| `image` | jpg, jpeg, png, gif, webp, bmp, svg (+ jfif, pjpeg, pjp, not enabled by default) | inline at `/{uuid}.{ext}` |
+| `video` | mp4, webm | inline at `/{uuid}.{ext}` (seekable, Range requests) |
+| `file` | tiff, tif, mpeg, mpg, psd, xcf, and **any custom extension** | download only, at `/file/{uuid}.{ext}` |
+
+Only extensions listed in `storage.allowed_extensions` can be uploaded. For built-in types the file content must match the format (a renamed HTML file is rejected). Custom extensions (e.g. `zip`, `blend`) are accepted without a content check, but are only ever served as `application/octet-stream` downloads, so they can never run in the browser.
+
+Every upload is served with `X-Content-Type-Options: nosniff` and a sandboxing `Content-Security-Policy`. SVGs can contain scripts; opened directly, they still can't run code on the S.I.M.P origin.
 
 ## POST /api/upload
 
-Upload an image file. Requires a valid upload key.
+Upload a file of any allowed type. Requires the upload key, either as the `key` form field (ShareX and scripts) or the `upload_key` cookie set at login (the admin UI). No CSRF token is needed.
 
 - **Method:** POST
 - **Path:** `/api/upload`
 - **Source:** [handlers.go](https://github.com/DanonekTM/SIMP/blob/main/backend/internal/handlers/handlers.go)
 
-### Headers
-
-- `X-CSRF-Token`: CSRF token from login/refresh
-
 ### Form Data
 
-- `file`: Image file (required)
+- `img` or `file`: the file (required)
+- `key`: Upload key (required unless the `upload_key` cookie is present)
+
+The extension must be in `storage.allowed_extensions` (case-insensitive). For built-in types the content must also match the format (see [Upload types](#upload-types)).
+
+The public slug (`uuid`) is always random and can't be chosen by the uploader.
 
 ### Response
 
@@ -35,8 +50,9 @@ Upload an image file. Requires a valid upload key.
   "isPrivate": false,
   "privateKey": "string",
   "views": 0,
+  "kind": "image",
   "url": "/uuid.ext",
-  "full_link": "http://domain/uuid.ext"
+  "full_link": "https://domain/uuid.ext"
 }
 ```
 
@@ -44,26 +60,26 @@ Upload an image file. Requires a valid upload key.
 
 ```bash
 curl -X POST \
-  -H "X-CSRF-Token: <csrf_token>" \
+  -F "key=<upload_key>" \
   -F "file=@/path/to/image.png" \
   http://localhost:8080/api/upload
 ```
 
 ### Errors
 
-- 400: Invalid request, file too large, file type not allowed, storage limit reached
-- 401: Not authenticated
-- 403: Invalid CSRF token
+- 400: Missing file, file larger than `max_file_size`, extension not allowed, content doesn't match the extension, storage limit reached
+- 401: Missing or wrong upload key (also returned when no `upload_key` is configured)
+- 413: Request body far larger than `max_file_size` (rejected before it is read)
 - 500: Internal server error
 
 ---
 
-## DELETE /api/delete/&#123;uuid&#125;
+## DELETE /api/delete/&#123;id&#125;
 
-Delete an image by UUID. Requires authentication and CSRF token.
+Delete an upload by its numeric `id` (from `/api/list`). Requires authentication and CSRF token.
 
 - **Method:** DELETE
-- **Path:** `/api/delete/{uuid}`
+- **Path:** `/api/delete/{id}`
 - **Source:** [handlers.go](https://github.com/DanonekTM/SIMP/blob/main/backend/internal/handlers/handlers.go)
 
 ### Headers
@@ -75,7 +91,7 @@ Delete an image by UUID. Requires authentication and CSRF token.
 ```bash
 curl -X DELETE \
   -H "X-CSRF-Token: <csrf_token>" \
-  http://localhost:8080/api/delete/abc123
+  http://localhost:8080/api/delete/1
 ```
 
 ### Response
@@ -90,16 +106,21 @@ curl -X DELETE \
 
 ## GET /api/list
 
-List all images. Requires authentication.
+List uploads, newest first. Requires authentication.
 
 - **Method:** GET
 - **Path:** `/api/list`
 - **Source:** [handlers.go](https://github.com/DanonekTM/SIMP/blob/main/backend/internal/handlers/handlers.go)
 
+### Query Parameters
+
+- `type` (optional): `media` (images + videos, the admin Images page), `file` (the admin Files page), `image` (images except GIFs), `gif`, `video`, or an exact extension such as `psd`. Omitted: everything.
+- `from`, `to` (optional): upload date range, `YYYY-MM-DD`, both inclusive.
+
 ### Response
 
 ```json
-[
+{ "images": [
   {
     "id": 1,
     "uuid": "string",
@@ -110,66 +131,30 @@ List all images. Requires authentication.
     "isPrivate": false,
     "privateKey": "string",
     "views": 0,
+    "kind": "image",
     "url": "/uuid.ext"
   }
-]
+] }
 ```
+
+`url` is the public link: `/{uuid}.{ext}` for images and videos, `/file/{uuid}.{ext}` for files, plus `?key=...` when private.
 
 ### Example
 
 ```bash
-curl http://localhost:8080/api/list
+curl "http://localhost:8080/api/list?type=video&from=2026-11-01"
 ```
 
 ### Errors
 
 - 401: Not authenticated
-- 500: Internal server error
-
----
-
-## GET /api/images/&#123;id&#125;
-
-Get image details by ID. Requires authentication.
-
-- **Method:** GET
-- **Path:** `/api/images/{id}`
-- **Source:** [handlers.go](https://github.com/DanonekTM/SIMP/blob/main/backend/internal/handlers/handlers.go)
-
-### Response
-
-```json
-{
-  "id": 1,
-  "uuid": "string",
-  "filename": "string",
-  "extension": "string",
-  "size": 12345,
-  "uploadedAt": "2024-01-01T00:00:00Z",
-  "isPrivate": false,
-  "privateKey": "string",
-  "views": 0,
-  "url": "/uuid.ext"
-}
-```
-
-### Example
-
-```bash
-curl http://localhost:8080/api/images/1
-```
-
-### Errors
-
-- 401: Not authenticated
-- 404: Image not found
 - 500: Internal server error
 
 ---
 
 ## GET /api/proxy/&#123;uuid&#125;.&#123;ext&#125;
 
-Serve an image via authenticated proxy, this request doesn't count as a view for analytics. Requires authentication.
+Serve any upload (including private ones) to the logged-in admin. This request doesn't count as a view. Files are sent as downloads (`Content-Disposition: attachment`). Requires authentication.
 
 - **Method:** GET
 - **Path:** `/api/proxy/{uuid}.{ext}`
@@ -183,16 +168,17 @@ curl http://localhost:8080/api/proxy/abc123.png
 
 ### Response
 
-- 200: Image file
+- 200: Image file, sent with `Cache-Control: private, max-age=86400` (image bytes behind a UUID never change, so the admin UI can cache them)
+- 400: Path isn't `{uuid}.{ext}`
 - 401: Not authenticated
-- 404: Image not found
+- 404: Image not found, or the extension doesn't match the stored one
 - 500: Internal server error
 
 ---
 
 ## GET /&#123;uuid&#125;.&#123;ext&#125;
 
-Serve a public or private image by UUID and extension. For private images, a key query parameter is required.
+Serve an image or video inline by UUID and extension. For private uploads, a `key` query parameter is required. For a **file**-kind upload this URL redirects (301, keeping `?key=`) to its `/file/` link.
 
 - **Method:** GET
 - **Path:** `/{uuid}.{ext}`
@@ -200,7 +186,7 @@ Serve a public or private image by UUID and extension. For private images, a key
 
 ### Query Parameters (for private images)
 
-- `key`: base64-encoded private key
+- `key`: the image's access key, base64-encoded and URL-escaped. You don't build this yourself: use the `url` returned by `/api/list` or `/api/privacy/{id}`. Keys are random and generated by the server when an image is made private.
 
 ### Example
 
@@ -208,12 +194,27 @@ Serve a public or private image by UUID and extension. For private images, a key
 # Public image
 curl http://localhost:8080/abc123.png
 
-# Private image
-curl http://localhost:8080/abc123.png?key=base64encodedkey
+# Private image (url as returned by the API)
+curl "http://localhost:8080/abc123.png?key=S2dRTEpHY1ZJSEFoSXoxQS1qUmx0Zw%3D%3D"
 ```
 
 ### Response
 
-- 200: Image file
-- 404: Image not found or invalid key
+- 200: Image file. Public images are sent with `Cache-Control: public, no-cache` (CDNs revalidate every request, so privacy changes and deletes take effect at once and every view is counted). Private images are sent with `Cache-Control: no-store`.
+- 404: Missing image, wrong extension, or missing/wrong key (the 404 page)
+
+Repeat views of the same image from the same IP within 30 minutes are counted once.
 - 500: Internal server error
+
+---
+
+## GET /file/&#123;uuid&#125;.&#123;ext&#125;
+
+Download any upload. This is the public link for files browsers can't display (TIFF, PSD, XCF, MPEG, custom types), and it works for images and videos too. The response has the real `Content-Type` and `Content-Disposition: attachment` with the original filename. Private uploads need the `key` query parameter, exactly as for `/{uuid}.{ext}`. Downloads count as views.
+
+```bash
+curl -OJ "http://localhost:8080/file/abc123.psd"
+```
+
+- 200: The file
+- 404: Missing upload or missing/wrong key

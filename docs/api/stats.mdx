@@ -59,7 +59,9 @@ curl http://localhost:8080/api/stats/1
 
 ## POST /api/privacy/&#123;id&#125;
 
-Toggle privacy for an image. Requires CSRF token.
+Make an image private or public. Requires CSRF token.
+
+Making an image private generates a random access key on the server. The plain image URL then returns the 404 page, and only the returned `url` (which carries `?key=...`) shows the image. Making it private again creates a new key, so old private links stop working.
 
 - **Method:** POST
 - **Path:** `/api/privacy/{id}`
@@ -74,16 +76,21 @@ Toggle privacy for an image. Requires CSRF token.
 ```bash
 curl -X POST \
   -H "X-CSRF-Token: <csrf_token>" \
+  -d '{"isPrivate": true}' \
   http://localhost:8080/api/privacy/1
 ```
 
 ### Response
 
+The updated image:
+
 ```json
 {
-  "success": true,
-  "is_private": true,
-  "private_key": "string"
+  "id": 1,
+  "uuid": "TQljmEzRmE",
+  "isPrivate": true,
+  "privateKey": "KgQLJGcVIHAhIz1A-jRltg",
+  "url": "/TQljmEzRmE.png?key=S2dRTEpHY1ZJSEFoSXoxQS1qUmx0Zw%3D%3D"
 }
 ```
 

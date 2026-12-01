@@ -36,9 +36,8 @@ services:
   # Optional Redis service - comment out if not needed
   simp-redis:
     container_name: simp-redis
-    image: redis:latest
-    ports:
-      - "6379:6379"
+    image: redis:8.12-alpine
+    # No host port mapping: Redis has no password, and simp reaches it over the compose network
     volumes:
       - redis_data:/data
     command: redis-server --appendonly yes
@@ -151,11 +150,28 @@ The application will be available at http://localhost:3000 by default. All data 
 
 ## (Optional) Use Docker Compose
 
-See [Docker Compose Guide](./docker-compose.mdx) for a full-stack example.
+The `docker-compose.yml` shown above (also in `docker/` in the repository) runs S.I.M.P together with the optional Redis rate limiter. Start it with `docker compose up -d` from the `docker/` directory.
 
 ## Security & Tips
 
-- Change all default secrets and passwords in `config.yaml`.
+- Change all default secrets and passwords in `config.yaml`. With `environment: production` the server refuses to start while `jwt_secret`, `upload_key` or `user.password` still hold the example values (`jwt_secret` must be 32+ characters).
 - Use Docker secrets or environment variables for sensitive values in production.
 - Mount volumes for persistent data.
-- Use a reverse proxy (e.g., Nginx, Traefik) for HTTPS and domain routing.
+- Use a reverse proxy (e.g., Nginx, Traefik) for HTTPS and domain routing, and set `proxy.trusted_proxies` to match it (`private` or the Docker network CIDR when the proxy is another container). See [Reverse Proxy & Cloudflare](./reverse-proxy.mdx).
+- The image runs as an unprivileged user (uid/gid `1000`), not root. The mounted `simp_app/` directory and `simp.db` must be writable by that user.
+
+### Upgrading from an image that ran as root
+
+Files created by older images are owned by root. Fix their ownership once before starting the new image, otherwise the database and uploads are read-only for the server:
+
+```bash
+docker compose down
+sudo chown -R 1000:1000 ./simp_app
+docker compose up -d
+```
+
+To use a different uid/gid (for example to match your host user), build the image yourself with `--build-arg UID=... --build-arg GID=...`.
+
+### Version
+
+Images built by the release workflow show their version in the admin footer and in the startup log. When building locally, pass it with `--build-arg VERSION=1.2.3`, otherwise it shows `dev`.
