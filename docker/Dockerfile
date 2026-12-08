@@ -28,7 +28,7 @@ ENV CGO_ENABLED=1 GOOS=linux GOARCH=${TARGETARCH}
 RUN go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o simp ./cmd/main.go
 
 # Final stage
-FROM alpine:3.24
+FROM alpine:3.25
 ARG UID=1000
 ARG GID=1000
 WORKDIR /app
